@@ -68,6 +68,7 @@ for f in ["ocr/engines.py","ocr/prepare.py"]:
     worker[f] = src(f)
 worker["ocr/pipeline.py"] = '''
 import os, re, db, regulations, schedule_ocr, ocr_summary
+os.environ.setdefault("RAPID_LIMIT_SIDE","1440")
 from ocr import engines
 from utils import no_accent_vietnamese, normalize
 from rapidfuzz import fuzz, process
