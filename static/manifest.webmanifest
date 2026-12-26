@@ -21,6 +21,7 @@
     { "name": "Lịch thi & Hạn", "short_name": "Lịch thi", "url": "/#exams" },
     { "name": "Bảng điểm", "short_name": "Bảng điểm", "url": "/#grades" },
     { "name": "Tự học 40-20", "short_name": "Tự học", "url": "/#study" },
-    { "name": "Bản đồ UED", "short_name": "Bản đồ", "url": "/#campus" }
+    { "name": "Bản đồ UED", "short_name": "Bản đồ", "url": "/#campus" },
+    { "name": "Xếp tín chỉ", "short_name": "Xếp tín chỉ", "url": "/#planner" }
   ]
 }

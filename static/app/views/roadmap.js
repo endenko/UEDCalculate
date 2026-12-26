@@ -5,7 +5,7 @@
 import { getAll, getCurrentSemester, getProfile, putItem, uid } from '../db.js';
 import { esc, icon, renderIcons, semesterShortLabel, toast } from '../ui.js';
 
-export async function renderRoadmap(container) {
+export async function renderRoadmap(container, navigate) {
     const [profile, courses, curSem] = await Promise.all([getProfile(), getAll('student_courses'), getCurrentSemester()]);
     let programs = [];
     let road = null;
@@ -104,7 +104,10 @@ export async function renderRoadmap(container) {
 
                 <div class="card small row-between" style="margin-bottom:16px;flex-wrap:wrap;gap:8px;">
                     <span>${esc(road.note)}</span>
-                    <span class="badge ${curInProgCredits > 24 ? 'badge-red' : 'badge-blue'} tabular">Đang đăng ký ${esc(semesterShortLabel(curSem))}: ${curInProgCredits} TC${curInProgCredits > 24 ? ' (vượt ngưỡng 24 TC!)' : ''}</span>
+                    <div class="row" style="gap:8px;">
+                        <span class="badge ${curInProgCredits > 24 ? 'badge-red' : 'badge-blue'} tabular">Đang đăng ký ${esc(semesterShortLabel(curSem))}: ${curInProgCredits} TC${curInProgCredits > 24 ? ' (vượt ngưỡng 24 TC!)' : ''}</span>
+                        <button type="button" class="btn btn-soft btn-sm" id="btnGoPlanner">${icon('sliders-horizontal')} Sắp xếp tín chỉ &amp; Gợi ý môn →</button>
+                    </div>
                 </div>
 
                 ${(road.semesters || []).length ? `
@@ -116,7 +119,7 @@ export async function renderRoadmap(container) {
                                     ${[...(s.bat_buoc || []), ...(s.tu_chon || [])].map((row) => {
                                         const stBadge = row.status === 'dat' ? 'badge-green' : (row.status === 'dang_hoc' ? 'badge-blue' : 'badge-muted');
                                         const stText = row.status === 'dat' ? 'Đã đạt' : (row.status === 'dang_hoc' ? 'Đang học' : 'Chưa học');
-                                        const regIdx = row.status === 'chua_hoc' ? regList.push(row) - 1 : -1;
+                                        const regIdx = (row.status === 'thieu' || row.status === 'chua_hoc') ? regList.push(row) - 1 : -1;
                                         return `
                                             <div class="row-between small" style="border:1px solid var(--border);border-radius:12px;padding:8px 10px;gap:8px;">
                                                 <div style="min-width:0;">
@@ -146,6 +149,7 @@ export async function renderRoadmap(container) {
         renderIcons(container);
 
         container.querySelector('#rmProgramSel').onchange = (e) => loadProgram(e.target.value);
+        container.querySelector('#btnGoPlanner')?.addEventListener('click', () => navigate && navigate('planner'));
         container.querySelectorAll('[data-reg-idx]').forEach((btn) => {
             btn.onclick = async () => {
                 const row = regList[Number(btn.dataset.regIdx)];

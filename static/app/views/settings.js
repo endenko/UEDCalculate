@@ -13,6 +13,7 @@ import {
     importJsonBackup, restoreLastSnapshot,
 } from '../backup.js';
 import { confirmDialog, esc, icon, openModal, renderIcons, toast } from '../ui.js';
+import { bindThemeControls, renderThemeControlsHtml } from '../theme.js';
 import { openCalendarSyncModal } from './timetable.js';
 
 export async function renderSettings(container, navigate) {
@@ -41,6 +42,7 @@ export async function renderSettings(container, navigate) {
             <button class="kpi-card" data-go="reminders"><div class="kpi-label">${icon('bell')} Nhắc nhở học tập</div><div class="xs muted">Bài tập &amp; hạn chót</div></button>
             <button class="kpi-card" data-go="study"><div class="kpi-label">${icon('timer')} Tự học 40-20 &amp; Thẻ nhớ</div><div class="xs muted">Focus Lock, chuyên cần, học phí</div></button>
             <button class="kpi-card" data-go="campus"><div class="kpi-label">${icon('map-pin')} Bản đồ &amp; Phòng học UED</div><div class="xs muted">459 Tôn Đức Thắng · giải mã phòng</div></button>
+            <button class="kpi-card" data-go="planner"><div class="kpi-label">${icon('sliders-horizontal')} Xếp tín chỉ &amp; Gợi ý môn</div><div class="xs muted">Cân bằng tải học kỳ CTĐT</div></button>
         </div>
 
         <div class="grid grid-2">
@@ -91,9 +93,8 @@ export async function renderSettings(container, navigate) {
                             <button type="button" class="btn btn-outline btn-sm" id="btnTestNotif">${icon('bell-ring')} Gửi thử</button>
                         </div>
                     </div>
-                    <div class="row-between">
-                        <div><div class="fw-700 small">Giao diện màu sắc</div><div class="xs muted">Sáng (mặc định) hoặc Tối dịu mắt</div></div>
-                        <button class="btn btn-outline btn-sm" id="btnSetTheme">${settings?.theme === 'dark' ? 'Chuyển sang Sáng' : 'Chuyển sang Tối'}</button>
+                    <div style="border-top:1px solid var(--border);padding-top:10px;" id="settingsThemePanel">
+                        ${renderThemeControlsHtml({ theme: settings?.theme, accentId: settings?.accentId, customColor: settings?.customColor })}
                     </div>
                 </section>
 
@@ -193,13 +194,15 @@ export async function renderSettings(container, navigate) {
         toast('Thử thông báo trong app: Sắp vào lớp (15p) · Phòng A5-206 (Nhà Khuê Văn · Tầng 2).', 'info', 4500, { force: true });
     };
 
-    container.querySelector('#btnSetTheme').onclick = async () => {
-        const next = settings.theme === 'dark' ? 'light' : 'dark';
-        settings.theme = next;
-        document.documentElement.dataset.theme = next;
-        await putItem('app_settings', settings);
-        renderSettings(container, navigate);
-    };
+    const themePanel = container.querySelector('#settingsThemePanel');
+    if (themePanel) {
+        bindThemeControls(themePanel, settings, async (next) => {
+            settings.theme = next.theme;
+            settings.accentId = next.accentId;
+            settings.customColor = next.customColor;
+            await putItem('app_settings', settings, true);
+        });
+    }
 
     container.querySelector('#btnExpJson').onclick = () => exportJsonBackup().then(() => toast('Đã xuất file sao lưu JSON!', 'success'));
     container.querySelector('#fileImpJson').onchange = async (e) => {

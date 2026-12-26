@@ -454,6 +454,240 @@ def academic_roadmap():
     return jsonify({"success": True, **roadmap.build_roadmap(nganh, courses)})
 
 
+def _load_status(credits: int, is_summer: bool = False) -> str:
+    if is_summer:
+        return "over" if credits > 9 else ("heavy" if credits >= 7 else ("ideal" if credits >= 3 else "low"))
+    if credits > 24:
+        return "over"
+    if credits >= 22:
+        return "heavy"
+    if credits >= 14:
+        return "ideal"
+    return "low"
+
+
+@api_v2.route("/api/academic/planner/recommend", methods=["POST"])
+def academic_planner_recommend():
+    """Recommend next courses and auto-arrange remaining credits into balanced semesters."""
+    data = request.get_json(silent=True) or {}
+    nganh = (data.get("nganh") or "").strip()
+    cohort = data.get("cohort") or ""
+    rule = _rule_for_cohort(cohort, data.get("rule"))
+    raw_courses = [_normalize_course_input(c) for c in (data.get("courses") or []) if isinstance(c, dict)]
+    target_credits = max(12, min(24, int(data.get("target_credits") or 18)))
+    include_summer = bool(data.get("include_summer"))
+
+    # 1. Summarize student transcript to find failed (F) and GPA-boost candidates
+    letter_pts = {"A+": 4.0, "A": 4.0, "B+": 3.5, "B": 3.0, "C+": 2.5, "C": 2.0, "D+": 1.5, "D": 1.0, "F": 0.0}
+    passed_keys = set()
+    latest_by_key = {}
+    total_gpa_credits = 0.0
+    completed_credits = 0
+
+    for c in raw_courses:
+        if c.get("in_progress") or c.get("courseStatus") == "in_progress":
+            continue
+        code = str(c.get("ma_hp") or "").strip().lower()
+        name = str(c.get("ten_mon") or "").strip()
+        key = code or name.lower()
+        if not key:
+            continue
+        cr = int(c.get("tin_chi") or 0)
+        letter = str(c.get("diem_he_4") or "").strip().upper()
+        if roadmap.course_passed(c):
+            passed_keys.add(key)
+            completed_credits += cr
+        if letter in letter_pts and cr > 0:
+            total_gpa_credits += cr
+        prev = latest_by_key.get(key)
+        if prev is None or (int(c.get("lan") or 1) >= int(prev.get("lan") or 1)):
+            latest_by_key[key] = c
+
+    retake_failed = []
+    gpa_boost_candidates = []
+    denom = max(1.0, total_gpa_credits)
+    for key, c in latest_by_key.items():
+        cr = int(c.get("tin_chi") or 3)
+        letter = str(c.get("diem_he_4") or "").strip().upper()
+        if key not in passed_keys and (letter == "F" or c.get("courseStatus") == "failed"):
+            retake_failed.append({
+                "ma_hp": c.get("ma_hp") or "",
+                "ten_mon": c.get("ten_mon") or "Học phần",
+                "tin_chi": cr,
+                "loai": "bat_buoc",
+                "hoc_ky": None,
+                "current_letter": "F",
+                "priority": 1,
+                "tag": "Học lại",
+                "reason": "Môn chưa đạt (F) — cần đăng ký học lại sớm để không chậm tiến độ tốt nghiệp.",
+            })
+        elif key in passed_keys and letter in ("D", "D+", "C"):
+            gp = letter_pts.get(letter, 1.0)
+            cpa_gain = round(((4.0 - gp) * cr) / denom, 3)
+            gpa_boost_candidates.append({
+                "ma_hp": c.get("ma_hp") or "",
+                "ten_mon": c.get("ten_mon") or "Học phần",
+                "tin_chi": cr,
+                "loai": "cai_thien",
+                "hoc_ky": None,
+                "current_letter": letter,
+                "cpa_gain": cpa_gain,
+                "priority": 4,
+                "tag": "Cải thiện",
+                "reason": f"Điểm hiện tại {letter} — nếu cải thiện lên A có thể kéo CPA tăng khoảng +{cpa_gain:.2f}.",
+            })
+    gpa_boost_candidates.sort(key=lambda x: (-x["cpa_gain"], -x["tin_chi"]))
+
+    # 2. Pull CTĐT roadmap gaps from real UED curriculum data when program is selected
+    inferred_sem = max(1, min(8, completed_credits // 16 + 1))
+    next_sem_no = int(data.get("current_semester_no") or inferred_sem)
+    overdue_required = []
+    upcoming_required = []
+    electives_needed = []
+    has_plan = False
+    elective_remaining_credits = 0
+    remaining_credits = 0
+
+    if nganh:
+        rm = roadmap.build_roadmap(nganh, raw_courses)
+        if rm.get("found"):
+            has_plan = bool(rm.get("has_plan"))
+            remaining_credits = int(rm.get("remaining_credits") or 0)
+            ele_cap = rm.get("tu_chon_toi_thieu") or 0
+            ele_done = rm.get("elective_done_credits") or 0
+            elective_remaining_credits = max(0, int(ele_cap) - int(ele_done))
+            missing = rm.get("missing") or []
+            for m in missing:
+                cr = int(m.get("tin_chi") or 0) or 3
+                hk = m.get("hoc_ky")
+                loai = m.get("loai") or "bat_buoc"
+                item = {
+                    "ma_hp": m.get("ma_hp") or "",
+                    "ten_mon": m.get("ten_mon") or "",
+                    "tin_chi": cr,
+                    "loai": loai,
+                    "hoc_ky": hk,
+                }
+                if loai == "tu_chon":
+                    item.update({
+                        "priority": 5,
+                        "tag": "Tự chọn",
+                        "reason": f"Tự chọn CTĐT{f' HK {hk}' if hk else ''} — chọn đủ {elective_remaining_credits} TC còn thiếu.",
+                    })
+                    electives_needed.append(item)
+                elif hk is not None and int(hk) < next_sem_no:
+                    item.update({
+                        "priority": 2,
+                        "tag": "Trễ lộ trình",
+                        "reason": f"Học phần bắt buộc từ HK {hk} chưa hoàn thành.",
+                    })
+                    overdue_required.append(item)
+                else:
+                    item.update({
+                        "priority": 3,
+                        "tag": f"HK {hk}" if hk else "Bắt buộc",
+                        "reason": f"Đúng lộ trình CTĐT{f' HK {hk}' if hk else ''}.",
+                    })
+                    upcoming_required.append(item)
+            overdue_required.sort(key=lambda x: (x["hoc_ky"] or 99, x["ten_mon"]))
+            upcoming_required.sort(key=lambda x: (x["hoc_ky"] or 99, x["ten_mon"]))
+            electives_needed.sort(key=lambda x: (x["hoc_ky"] or 99, x["ten_mon"]))
+
+    # 3. Deterministic credit-balanced bin packing
+    queue = []
+    seen = set()
+    def _push(items, max_credits=None):
+        used = 0
+        for it in items:
+            k = (it.get("ma_hp") or it.get("ten_mon") or "").strip().lower()
+            if not k or k in seen:
+                continue
+            cr = int(it.get("tin_chi") or 3)
+            if max_credits is not None and used + cr > max_credits and used > 0:
+                continue
+            if max_credits is not None and used >= max_credits:
+                break
+            seen.add(k)
+            used += cr
+            queue.append(dict(it))
+
+    _push(retake_failed)
+    _push(overdue_required)
+    _push(upcoming_required)
+    if elective_remaining_credits > 0:
+        _push(electives_needed, max_credits=elective_remaining_credits)
+
+    auto_schedule = []
+    sem_idx = 0
+    normal_count = 0
+    cursor = list(queue)
+
+    def _next_bucket(is_summer: bool):
+        nonlocal sem_idx
+        sem_idx += 1
+        if is_summer:
+            return {"id": f"plan_he_{sem_idx}", "label": f"HK Hè ({sem_idx})", "is_summer": True, "cap": 9, "courses": [], "credits": 0}
+        label = "Kỳ tới" if normal_count == 0 else f"Kỳ +{normal_count + 1}"
+        return {"id": f"plan_s_{sem_idx}", "label": label, "is_summer": False, "cap": target_credits, "courses": [], "credits": 0}
+
+    while cursor and len(auto_schedule) < 12:
+        is_summer = include_summer and normal_count > 0 and normal_count % 2 == 0 and (not auto_schedule or not auto_schedule[-1]["is_summer"])
+        bucket = _next_bucket(is_summer)
+        cap = 9 if is_summer else min(24, target_credits)
+        still = []
+        for item in cursor:
+            cr = int(item.get("tin_chi") or 3)
+            if bucket["credits"] + cr <= cap:
+                bucket["courses"].append(item)
+                bucket["credits"] += cr
+            elif bucket["credits"] == 0 and not is_summer and cr <= 24:
+                bucket["courses"].append(item)
+                bucket["credits"] += cr
+            else:
+                still.append(item)
+        if not bucket["courses"]:
+            if is_summer:
+                is_summer = False
+                bucket = _next_bucket(False)
+                cap = min(24, target_credits)
+                bucket["courses"].append(cursor[0])
+                bucket["credits"] += int(cursor[0].get("tin_chi") or 3)
+                still = cursor[1:]
+            else:
+                break
+        bucket["load_status"] = _load_status(bucket["credits"], bucket["is_summer"])
+        auto_schedule.append(bucket)
+        if not bucket["is_summer"]:
+            normal_count += 1
+        cursor = still
+
+    return jsonify({
+        "success": True,
+        "rule": rule,
+        "nganh": nganh,
+        "has_plan": has_plan,
+        "next_sem_no": next_sem_no,
+        "target_credits": target_credits,
+        "include_summer": include_summer,
+        "summary": {
+            "completed_credits": completed_credits,
+            "remaining_credits": remaining_credits,
+            "failed_count": len(retake_failed),
+            "overdue_count": len(overdue_required),
+            "elective_remaining_credits": elective_remaining_credits,
+            "estimated_semesters": len(auto_schedule),
+        },
+        "recommendations": {
+            "retake_failed": retake_failed,
+            "overdue_required": overdue_required,
+            "upcoming_required": upcoming_required,
+            "gpa_boost_candidates": gpa_boost_candidates[:12],
+            "electives_needed": electives_needed[:25],
+        },
+        "auto_schedule": auto_schedule,
+    })
+
+
 # ========================================================
 # Conflict detection & stateless ICS export
 # ========================================================

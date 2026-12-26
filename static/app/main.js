@@ -5,6 +5,7 @@
 import { ensureBootstrap, getAll, getCurrentSemester, getSettings, putItem } from './db.js';
 import { closeModal, esc, icon, openModal, renderIcons, syncServiceWorkerReminders, toast } from './ui.js';
 import { decodeUedRoom } from './ued-campus.js';
+import { applyTheme, bindThemeControls, renderThemeControlsHtml } from './theme.js';
 import { renderDashboard } from './views/dashboard.js';
 import { renderOcrCenter } from './views/ocr-center.js';
 import { renderTimetable } from './views/timetable.js';
@@ -18,6 +19,7 @@ import { renderReminders } from './views/reminders.js';
 import { renderSettings } from './views/settings.js';
 import { renderStudyHub } from './views/study-hub.js';
 import { renderCampusMap } from './views/campus-map.js';
+import { renderCreditPlanner } from './views/credit-planner.js';
 
 const ROUTES = {
     dashboard: { title: 'Tổng quan học tập', render: renderDashboard },
@@ -28,6 +30,7 @@ const ROUTES = {
     semesters: { title: 'Quản lý học kỳ', render: renderSemesters },
     simulator: { title: 'Tính điểm dự kiến', render: renderSimulator },
     roadmap: { title: 'Tiến độ học tập', render: renderRoadmap },
+    planner: { title: 'Sắp xếp tín chỉ & Gợi ý môn', render: renderCreditPlanner },
     catalog: { title: 'Danh mục học phần', render: renderCatalog },
     reminders: { title: 'Nhắc nhở học tập', render: renderReminders },
     study: { title: 'Tự học & Tiện ích SV', render: renderStudyHub },
@@ -108,6 +111,7 @@ async function openGlobalSearch() {
         { label: 'OCR tự động', sub: 'Quét TKB, lịch thi, bảng điểm, CPA', route: 'ocr', ic: 'scan-text' },
         { label: 'Tính điểm dự kiến (What-if)', sub: 'Mô phỏng CPA & tốt nghiệp', route: 'simulator', ic: 'calculator' },
         { label: 'Tiến độ CTĐT & Đăng ký học phần', sub: 'Đối chiếu 68 ngành UED', route: 'roadmap', ic: 'map' },
+        { label: 'Sắp xếp tín chỉ & Gợi ý môn học', sub: 'Xếp đều TC, học lại, cải thiện CPA', route: 'planner', ic: 'sliders-horizontal' },
         { label: 'Cá nhân, ĐRL & Sao lưu JSON', sub: 'Thông báo, dữ liệu cục bộ', route: 'settings', ic: 'settings' },
     ];
     const fold = (s) => String(s || '').replace(/đ/g, 'd').replace(/Đ/g, 'D').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
@@ -198,8 +202,12 @@ async function boot() {
     // 1. Initialize IndexedDB & safe legacy migration
     await ensureBootstrap();
     const settings = await getSettings();
-    if (settings?.theme === 'dark') {
-        document.documentElement.dataset.theme = 'dark';
+    applyTheme(settings || {});
+    if (window.matchMedia) {
+        window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', async () => {
+            const st = await getSettings();
+            if (st?.theme === 'system') applyTheme(st);
+        });
     }
 
     // 2. Bind navigation buttons & Global Quick Search (Ctrl+K)
@@ -219,13 +227,29 @@ async function boot() {
         pill.hidden = !(ev.detail && ev.detail.active && Date.now() < ev.detail.until);
     });
 
-    // 3. Theme toggle
+    // 3. Theme toggle & 6-palette customizer modal
     document.getElementById('btnThemeToggle')?.addEventListener('click', async () => {
         const st = await getSettings();
         const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-        document.documentElement.dataset.theme = next;
         st.theme = next;
+        applyTheme(st);
         await putItem('app_settings', st, true);
+    });
+    document.getElementById('btnThemePalette')?.addEventListener('click', async () => {
+        const st = await getSettings();
+        openModal({
+            title: 'Giao diện & Bảng màu cá nhân',
+            html: renderThemeControlsHtml(st || {}),
+            onMount: (root) => {
+                bindThemeControls(root, st || {}, async (next) => {
+                    const fresh = await getSettings();
+                    fresh.theme = next.theme;
+                    fresh.accentId = next.accentId;
+                    fresh.customColor = next.customColor;
+                    await putItem('app_settings', fresh, true);
+                });
+            },
+        });
     });
 
     // 4. Online/offline indicators

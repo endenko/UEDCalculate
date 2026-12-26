@@ -17,6 +17,36 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/css/ued-calculate.css" />
+  <script>
+    (function () {
+      try {
+        var raw = localStorage.getItem('uedcalc_theme_cache');
+        if (!raw) return;
+        var c = JSON.parse(raw);
+        var mode = c.theme === 'dark' ? 'dark' : (c.theme === 'system' ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : 'light');
+        document.documentElement.dataset.theme = mode;
+        var map = {
+          ued_blue: ['#2455D6', '#173E9B', '#3975EE', '#E8F0FF', 'rgba(57,117,238,0.22)'],
+          pink: ['#DB2777', '#9D174D', '#EC4899', '#FCE7F3', 'rgba(236,72,153,0.22)'],
+          yellow: ['#D97706', '#92400E', '#F59E0B', '#FEF3C7', 'rgba(245,158,11,0.22)'],
+          mint: ['#059669', '#065F46', '#10B981', '#D1FAE5', 'rgba(16,185,129,0.22)'],
+          purple: ['#7C3AED', '#5B21B6', '#8B5CF6', '#EDE9FE', 'rgba(139,92,246,0.24)'],
+          coral: ['#EA580C', '#9A3412', '#F97316', '#FFEDD5', 'rgba(249,115,22,0.22)']
+        };
+        var p = map[c.accentId];
+        if (p) {
+          document.documentElement.dataset.accent = c.accentId;
+          document.documentElement.style.setProperty('--blue', p[0]);
+          document.documentElement.style.setProperty('--blue-deep', p[1]);
+          document.documentElement.style.setProperty('--blue-bright', p[2]);
+          document.documentElement.style.setProperty('--blue-light', mode === 'dark' ? p[4] : p[3]);
+        } else if (c.accentId === 'custom' && /^#[0-9a-fA-F]{6}$/.test(c.customColor || '')) {
+          document.documentElement.dataset.accent = 'custom';
+          document.documentElement.style.setProperty('--blue', c.customColor);
+        }
+      } catch (e) {}
+    })();
+  </script>
 </head>
 <body>
   <div class="app-shell">
@@ -41,6 +71,7 @@
       <button class="nav-item" data-route="semesters"><i data-lucide="layers"></i> Quản lý học kỳ</button>
       <button class="nav-item" data-route="simulator"><i data-lucide="calculator"></i> Tính điểm dự kiến</button>
       <button class="nav-item" data-route="roadmap"><i data-lucide="map"></i> Tiến độ học tập</button>
+      <button class="nav-item" data-route="planner"><i data-lucide="sliders-horizontal"></i> Xếp tín chỉ &amp; Gợi ý</button>
       <button class="nav-item" data-route="catalog"><i data-lucide="book-open"></i> Danh mục học phần</button>
       <button class="nav-item" data-route="reminders"><i data-lucide="bell"></i> Nhắc nhở</button>
       <button class="nav-item" data-route="study"><i data-lucide="timer"></i> Tự học &amp; Tiện ích</button>
@@ -73,6 +104,7 @@
           <span class="status-pill" id="netStatusPill"><span class="status-dot"></span><span id="netStatusText">Trực tuyến</span></span>
           <button class="btn btn-outline btn-icon" id="btnGlobalSearch" title="Tìm nhanh (Ctrl+K)" aria-label="Tìm nhanh toàn ứng dụng"><i data-lucide="search"></i></button>
           <button class="btn btn-soft btn-sm desktop-only" data-route="ocr"><i data-lucide="camera"></i> Quét ảnh</button>
+          <button class="btn btn-outline btn-icon" id="btnThemePalette" title="Chọn màu &amp; giao diện" aria-label="Chọn màu và giao diện"><i data-lucide="palette"></i></button>
           <button class="btn btn-outline btn-icon" id="btnThemeToggle" title="Đổi giao diện Sáng/Tối" aria-label="Đổi giao diện Sáng/Tối"><i data-lucide="moon"></i></button>
         </div>
       </header>

@@ -219,7 +219,7 @@ img { max-width: 100%; display: block; }
   background-color: var(--blue);
   background-image:
     radial-gradient(rgba(255, 255, 255, 0.16) 1.5px, transparent 1.5px),
-    linear-gradient(155deg, #3975EE 0%, #2455D6 58%, #173E9B 100%);
+    linear-gradient(155deg, var(--blue-bright) 0%, var(--blue) 58%, var(--blue-deep) 100%);
   background-size: 16px 16px, 100% 100%;
   color: #FFFFFF;
   border-radius: 24px;
@@ -1164,7 +1164,7 @@ table.data-table tr.row-danger { background: var(--red-soft); }
   position: fixed;
   inset: 0;
   z-index: 9999;
-  background: linear-gradient(160deg, #0F2557 0%, #173E9B 55%, #182230 100%);
+  background: linear-gradient(160deg, var(--blue-deep) 0%, var(--blue) 55%, #182230 100%);
   color: #FFFFFF;
   display: flex;
   flex-direction: column;
@@ -1255,3 +1255,93 @@ table.data-table tr.row-danger { background: var(--red-soft); }
     display: none;
   }
 }
+
+/* ===== Theme Swatches & Smart Credit Planner Styles ===== */
+.swatch-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+@media (max-width: 520px) {
+  .swatch-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.swatch-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 12px;
+  border: 1.5px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  text-align: left;
+  transition: border-color 0.14s, background 0.14s, transform 0.12s;
+}
+.swatch-btn:hover {
+  transform: translateY(-1px);
+  border-color: var(--blue);
+}
+.swatch-btn.active {
+  border-color: var(--blue);
+  background: var(--blue-light);
+  box-shadow: 0 0 0 2px var(--blue-light);
+}
+.swatch-dot {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.12);
+}
+
+.planner-sem-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: var(--shadow-sm);
+}
+.load-meter {
+  width: 100%;
+  height: 9px;
+  border-radius: 999px;
+  background: var(--muted);
+  overflow: hidden;
+}
+.load-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.22s ease;
+}
+.load-fill.low { background: #94A3B8; }
+.load-fill.ideal { background: var(--green); }
+.load-fill.heavy { background: var(--orange); }
+.load-fill.over { background: var(--red); }
+
+.planner-course-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.priority-tag {
+  font-size: 10.5px;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.priority-tag.p1 { background: var(--red-soft); color: var(--red); }
+.priority-tag.p2 { background: var(--orange-soft); color: #B46A0D; }
+.priority-tag.p3 { background: var(--blue-light); color: var(--blue); }
+.priority-tag.p4 { background: var(--yellow-soft); color: #92400E; }
+.priority-tag.p5 { background: var(--green-soft); color: var(--green); }

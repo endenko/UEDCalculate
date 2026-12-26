@@ -13,9 +13,9 @@ tags:
 ## Automated Backend & OCR Suite (`pytest`)
 
 - **Command**: `OCR_LIGHT=1 .venv/Scripts/python.exe -m pytest -q --ignore=tests/test_queue_gunicorn.py -k "not test_consumer_survives_fork"`
-- **Scope**: 67 upstream tests + 10 API v2/summary tests (`test_api_v2_and_ocr_summary.py`) + 10 OCR QA conditions (`test_ocr_qa_suite.py`) + 2 JS↔Python exact calculation parity tests (`test_calc_parity.py`) + 8 real-image OCR regression tests (`test_real_ocr_samples.py`) + 2 Campus Map & Focus Lock tests (`test_campus_and_focus.py`).
+- **Scope**: 67 upstream tests + 10 API v2/summary tests (`test_api_v2_and_ocr_summary.py`) + 10 OCR QA conditions (`test_ocr_qa_suite.py`) + 2 JS↔Python exact calculation parity tests (`test_calc_parity.py`) + 8 real-image OCR regression tests (`test_real_ocr_samples.py`) + 2 Campus Map & Focus Lock tests (`test_campus_and_focus.py`) + 3 Credit Planner & Theme Engine tests (`test_planner_and_themes.py`).
 - **Note**: `test_queue_gunicorn.py` and `test_consumer_survives_fork` are POSIX-only (`os.fork()` / `os.killpg()`) and skipped on Windows hosts.
-- **Result**: **99/99 PASSED** (`53.33s`).
+- **Result**: **102/102 PASSED** (`60.92s`).
 
 ## Browser E2E Verification (Playwright Headless Edge)
 
@@ -39,6 +39,7 @@ tags:
 | Deep Focus 40-20 & Focus Lock | Default `40:00`, Focus Lock pill, Fullscreen overlay, ambient Web Audio, tab-switch guard | PASS |
 | UED Campus Map & `room_notes` v3 | `A5-206` decoded (`Nhà Khuê Văn · Tầng 2 · Phòng 06`), SVG zone click, Dashboard→`TC-207` jump, note persisted | PASS |
 | Flashcards v4, `Ctrl+K` & Settings | Batch import, flip, `50%` mastery persisted, topbar Focus Lock pill, `A5-206` quick search jump, `30m` class lead & test notif | PASS |
+| Credit Planner v5 & 6 Color Themes | Dark+Pink `#DB2777`, Light+Yellow, custom `#14B8A6` persisted, auto-arrange failed/CTĐT, GPA-boost recs, `credit_plans` reload | PASS |
 | Responsive Mobile | `390×844` viewport screenshots, zero horizontal overflow | PASS |
 | Console / Page Errors | `0` page errors, `0` unexpected console errors | PASS |
 
@@ -51,7 +52,7 @@ tags:
 
 ## Knowledge Graph
 
-- Re-indexed with **Graphify AST**: `90` code files, `1,968` nodes, `5,230` edges, `83` communities (`graphify-out/graph.json`).
+- Re-indexed with **Graphify AST**: `93` code files, `2,002` nodes, `5,340` edges, `84` communities (`graphify-out/graph.json`).
 
 ## Deployment
 
@@ -65,4 +66,4 @@ tags:
   - `POST /api/academic/grades/calculate` → `200 OK` (`scoped.cpa: 3.25`, `rule: "qd1586"`)
   - `POST /api/ocr/timetable` (`thoi-khoa-bieu.png`) → `200 OK` (`ma_hp: "31241014"`, `tiet: [1, 2]`, `tuan: [1, 5]`, `week_start: "2026-08-17"`, `confidence: 85`)
 
-Linked notes: [[00-Index]] · [[01-Repository-Audit-and-Feature-Mapping]] · [[02-System-and-Data-Architecture]] · [[03-API-Contracts-and-Risks]] · [[06-OCR-Benchmark-and-Student-Features]] · [[07-Focus-Lock-and-UED-Campus-Map]] · [[08-Flashcards-Quick-Search-and-Registration]]
+Linked notes: [[00-Index]] · [[01-Repository-Audit-and-Feature-Mapping]] · [[02-System-and-Data-Architecture]] · [[03-API-Contracts-and-Risks]] · [[06-OCR-Benchmark-and-Student-Features]] · [[07-Focus-Lock-and-UED-Campus-Map]] · [[08-Flashcards-Quick-Search-and-Registration]] · [[09-Credit-Planner-and-Theme-System]]
