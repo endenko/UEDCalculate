@@ -99,7 +99,49 @@ export async function renderOcrCenter(container, navigate, params = {}) {
         }
     }
 
+    async function cloudOcr(file, mode) {
+        if (!file.size || file.size > 32 * 1024 * 1024) throw new Error('Hãy chọn ảnh từ 1 byte đến 32 MB.');
+        const post = async (path, data) => {
+            const res = await fetch('/api/ocr/' + path, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(data), signal: AbortSignal.timeout(30000)
+            });
+            if (!res.ok) throw new Error(res.status === 429 ? 'Vui lòng đợi một chút rồi quét lại.' : 'Không thể tạo tác vụ OCR (' + res.status + ').');
+            return res.json();
+        };
+        const { id, upload } = await post('uploads', { mode });
+        if (!id || !/^https:\/\/ued-grade-staging-uploads-8humqludccop\.s3(?:\.ap-southeast-1)?\.amazonaws\.com\/?$/.test(upload?.url)) {
+            throw new Error('Địa chỉ tải ảnh không hợp lệ.');
+        }
+        const body = new FormData();
+        for (const [key, value] of Object.entries(upload.fields)) body.append(key, value);
+        body.append('file', file, 'image');
+        const sent = await fetch(upload.url, {
+            method: 'POST', body, credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(120000)
+        });
+        if (!sent.ok) throw new Error('Không tải được ảnh lên. Hãy thử lại.');
+        await post('jobs', { id });
+        const deadline = Date.now() + 180000;
+        let delay = 800;
+        while (Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, delay));
+            delay = Math.min(2500, delay * 1.4);
+            const res = await fetch('/api/ocr/jobs/' + encodeURIComponent(id), {
+                cache: 'no-store', signal: AbortSignal.timeout(15000)
+            }).catch(() => null);
+            if (!res || res.status === 429 || res.status >= 500) continue;
+            if (!res.ok) throw new Error('Không tìm thấy tác vụ OCR. Hãy quét lại.');
+            const job = await res.json();
+            if (job.status === 'done' && job.result?.success) return job.result;
+            if (job.status === 'error' || job.status === 'done') throw new Error('Không đọc được ảnh. Hãy thử ảnh rõ nét hơn.');
+        }
+        throw new Error('Quét ảnh quá thời gian chờ. Hãy thử lại.');
+    }
+
     async function callOcrApi(file, requestedMode) {
+        if (['https://d36qno8kvkjnnn.cloudfront.net', 'https://uedcalculategrade.id.vn'].includes(location.origin)) {
+            return cloudOcr(file, requestedMode === 'transcript' ? state.sourceMode || 'computer' : requestedMode);
+        }
         const modeMeta = modeMetaById(requestedMode);
         const fd = new FormData();
         fd.append('file_anh', file);
