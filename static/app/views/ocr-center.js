@@ -71,7 +71,7 @@ export async function renderOcrCenter(container, navigate, params = {}) {
             const existing = (await getAll('timetables')).filter((t) => t.semesterId === semId);
             const keys = new Set(existing.map((t) => `${(t.courseCode || t.courseName || '').toLowerCase()}|${t.weekday}|${t.startTime}`));
             rows.forEach((r) => {
-                const k = `${(r.ma_hp || r.ten_mon || '').toLowerCase()}|${r.thu || 2}|${r.start || ''}`;
+                const k = `${(r.ma_hp || r.ten_mon || '').toLowerCase()}|${r.thu || ''}|${r.start || ''}`;
                 r._duplicate = keys.has(k);
                 r._include = !r._duplicate;
             });
@@ -99,6 +99,54 @@ export async function renderOcrCenter(container, navigate, params = {}) {
         }
     }
 
+    let roster;
+    function addLookup(stage) {
+        const box = document.createElement('details');
+        box.className = 'card';
+        box.style.marginBottom = '14px';
+        box.innerHTML = `<summary style="cursor:pointer;font-weight:700">Tra lịch UED theo mã môn, nhóm, lớp, giảng viên hoặc phòng</summary>
+        <p class="small muted">Học kỳ Thu 2026–2027 · <a target="_blank" rel="noopener" href="https://ued.udn.vn/wp-content/uploads/2026/07/TKB-du-kien-HK-Thu-26-27.xlsx">Lịch dự kiến</a> · <a target="_blank" rel="noopener" href="https://ued.udn.vn/wp-content/uploads/2026/10/TKB_KyThu_26-27_khoa232425_update.pdf">Bản cập nhật khóa 2023–2025</a>. Đối chiếu cổng sinh viên trước khi lưu. Tuần học cần xác nhận riêng.</p>
+        <input class="input" type="search" placeholder="Ví dụ 31621056, A1-201, thứ 2…" aria-label="Tra lịch dự kiến UED">
+        <div class="small" aria-live="polite" style="max-height:320px;overflow:auto"></div>`;
+        stage.before(box);
+        if(state.step==='review' && !state.editedRows.length) box.open=true;
+        const input = box.querySelector('input'), result = box.querySelector('div');
+        const fold = x => String(x).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replaceAll('đ','d');
+        input.oninput = async () => {
+            const q = fold(input.value.trim()).replace(/^t([2-7])$/, 'thu $1');
+            if (q.length < 2) { result.textContent = 'Nhập ít nhất hai ký tự.'; return; }
+            result.textContent = 'Đang tra lịch…';
+            try {
+                roster ||= fetch('/static/ued-thu-2026.json').then(r=>r.json());
+                const rows = await roster;
+                if (q !== fold(input.value.trim()).replace(/^t([2-7])$/, 'thu $1')) return;
+                const found = rows.filter(r=>fold([...r,'thứ '+r[7]].join(' ')).includes(q));
+                result.textContent = found.length + ' kết quả' + (found.length>20 ? ' · Hiện 20 dòng đầu, hãy nhập thêm để lọc' : '');
+                for (const [code,name,group,tc,gv,cls,room,day,shift,start,count] of found.slice(0,20)) {
+                    const b=document.createElement('button');
+                    b.type='button'; b.style.cssText='display:block;width:100%;padding:12px 4px;text-align:left;color:inherit;background:transparent;border:0;border-bottom:1px solid #8884;cursor:pointer';
+                    const last=Number(start)+Number(count)-1;
+                    b.textContent=code+' · '+name+' · '+tc+' TC · '+group+' · '+cls+' · '+gv+' · Thứ '+day+' · '+shift+' · Tiết '+start+'–'+last+' · '+room+'  ＋ Thêm vào bản nháp';
+                    b.onclick=()=>{
+                        if (!PERIODS[start] || !PERIODS[last] || Number(count)<1) return toast('Kiểm tra lại tiết học trong bản gốc.', 'error');
+                        if(state.step==='pick'){
+                            state.mode='timetable'; state.resolvedMode='timetable'; state.result={mode:'timetable',warnings:[]};
+                            state.editedRows=[]; state.step='review'; state.rawFile=null; state.processedFile=null;
+                        }
+                        state.editedRows.push({ma_hp:code,ten_mon:name,nhom:group,tin_chi:Number(tc),giang_vien:gv,phong:room,thu:Number(day),tiet:Array.from({length:Number(count)},(_,i)=>Number(start)+i),tuan:[],_include:true,provisional:true,missing_fields:['tuần học']});
+                        syncBackToActiveQueue();paint();
+                    };
+                    result.append(b);
+                }
+            } catch {roster=null; result.textContent='Không tải được lịch. Hãy xem tệp của trường ở trên.';}
+        };
+    }
+
+    function progress(text) {
+        const el=container.querySelector('#ocrProgress');
+        if (el) el.textContent=text;
+    }
+
     async function cloudOcr(file, mode) {
         if (!file.size || file.size > 32 * 1024 * 1024) throw new Error('Hãy chọn ảnh từ 1 byte đến 32 MB.');
         const post = async (path, data) => {
@@ -116,12 +164,14 @@ export async function renderOcrCenter(container, navigate, params = {}) {
         const body = new FormData();
         for (const [key, value] of Object.entries(upload.fields)) body.append(key, value);
         body.append('file', file, 'image');
+        progress('Đang tải ảnh lên…');
         const sent = await fetch(upload.url, {
             method: 'POST', body, credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(120000)
         });
         if (!sent.ok) throw new Error('Không tải được ảnh lên. Hãy thử lại.');
         await post('jobs', { id });
-        const deadline = Date.now() + 180000;
+        const started=Date.now(), deadline=started+90000;
+        progress('Đã nhận ảnh · Đang chờ xử lý…');
         let delay = 800;
         while (Date.now() < deadline) {
             await new Promise(resolve => setTimeout(resolve, delay));
@@ -132,6 +182,7 @@ export async function renderOcrCenter(container, navigate, params = {}) {
             if (!res || res.status === 429 || res.status >= 500) continue;
             if (!res.ok) throw new Error('Không tìm thấy tác vụ OCR. Hãy quét lại.');
             const job = await res.json();
+            progress((job.status==='running'?'Đang đọc chữ và đối chiếu học phần':'Đang chờ xử lý')+' · '+Math.round((Date.now()-started)/1000)+' giây');
             if (job.status === 'done' && job.result?.success) return job.result;
             if (job.status === 'error' || job.status === 'done') throw new Error('Không đọc được ảnh. Hãy thử ảnh rõ nét hơn.');
         }
@@ -279,16 +330,21 @@ export async function renderOcrCenter(container, navigate, params = {}) {
             sem = await ensureSemesterExists('2026-2027', '1');
         }
         const activeRows = state.editedRows.filter((r) => r._include !== false);
+        if (effMode==='timetable' && !activeRows.length) return toast('Chọn ít nhất một dòng trước khi lưu.', 'error');
         const origDataUrl = state.keepImage && state.rawFile ? await readAsDataUrl(state.rawFile) : null;
         let savedCount = 0;
 
         if (effMode === 'timetable') {
+            for (const r of activeRows) {
+                if (![2,3,4,5,6,7,8].includes(Number(r.thu)) || !r.tiet?.length || !r.tiet.every((n,i)=>PERIODS[n] && (!i || n===r.tiet[i-1]+1)) || r.tuan?.some(n=>!Number.isInteger(n)) || (r.provisional && !r.tuan?.length)) return toast('Kiểm tra thứ, tiết liên tiếp và tuần học từng dòng. Ví dụ 1-3,5 cho tuần học.', 'error');
+                r.start = PERIODS[r.tiet[0]][0]; r.end=PERIODS[r.tiet.at(-1)][1];
+            }
             const existing = (await getAll('timetables')).filter((t) => t.semesterId === sem.semesterId);
             const dupKeys = new Set(existing.map((t) => `${t.courseCode || t.courseName}|${t.weekday}|${t.startTime}`));
             const palette = ['#E8F0FF', '#EEE8FF', '#FEF5DC', '#FDE8EA', '#DCF4EE', '#E6F4FE'];
             const toAdd = [];
             activeRows.forEach((r, idx) => {
-                const key = `${r.ma_hp || r.ten_mon}|${r.thu || 2}|${r.start || ''}`;
+                const key = `${r.ma_hp || r.ten_mon}|${r.thu || ''}|${r.start || ''}`;
                 if (!r.ten_mon && !r.ma_hp) return;
                 if (dupKeys.has(key)) return;
                 dupKeys.add(key);
@@ -302,7 +358,9 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                     courseCode: r.ma_hp || '',
                     courseName: r.ten_mon || r.ma_hp || 'Học phần',
                     classroom: r.phong || '',
-                    weekday: Number(r.thu) || 2,
+                    weekday: Number(r.thu),
+                    credits: Number(r.tin_chi) || null,
+                    group: r.nhom || '',
                     periods,
                     startPeriod: periods[0] || null,
                     endPeriod: periods[periods.length - 1] || null,
@@ -577,6 +635,10 @@ export async function renderOcrCenter(container, navigate, params = {}) {
         });
 
         const stage = container.querySelector('#ocrStage');
+        if ((state.step==='pick' && state.mode==='timetable' && !state.batchQueue.length) || (state.step==='review' && effMode==='timetable')) {
+            addLookup(stage);
+            stage.insertAdjacentHTML('beforebegin','<p class="small muted" style="margin:10px 0">Để chữ nằm ngang và giữ hàng tiêu đề. Nếu bảng dài, cắt 5–10 dòng mỗi ảnh. Kiểm tra thứ, nhóm và tuần nghỉ trước khi lưu. <a href="https://daotao.ued.udn.vn/wp-content/uploads/2025/08/2025-0804-ThongBao-DieuChinh-KhungThoiGian-GiangDay.pdf" target="_blank" rel="noopener">Giờ tiết 1–12 của UED</a></p>');
+        }
 
         if (state.step === 'pick') {
             stage.innerHTML = `
@@ -676,7 +738,7 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                 <div class="card empty-state">
                     <div class="empty-icon">${icon('scan-text')}</div>
                     <h4>Đang nhận diện ${esc(modeObj.title)}...</h4>
-                    <p>Hệ thống đang tiền xử lý ảnh, dựng bảng theo tọa độ và đối chiếu danh mục học phần UED.</p>
+                    <p><span id="ocrProgress" aria-live="polite">Đang chuẩn bị ảnh…</span></p>
                 </div>
             `;
             renderIcons(stage);
@@ -843,18 +905,21 @@ export async function renderOcrCenter(container, navigate, params = {}) {
             body.innerHTML = toolbarHtml + `
                 <div class="table-wrap">
                     <table class="data-table">
-                        <thead><tr><th>Lưu</th><th>Mã HP</th><th>Tên học phần</th><th>Thứ</th><th>Tiết</th><th>Tuần học</th><th>Phòng</th><th>Độ tin cậy</th><th></th></tr></thead>
+                        <thead><tr><th>Lưu</th><th>Mã HP</th><th>Tên học phần</th><th>Thứ</th><th>Tiết</th><th>Tuần học</th><th>Phòng</th><th>Nhóm</th><th>TC</th><th>Giảng viên</th><th>Độ tin cậy</th><th></th></tr></thead>
                         <tbody>
                             ${state.editedRows.map((r, i) => `
                                 <tr class="${r._duplicate ? 'row-warn' : ((r.confidence || 70) < 65 || r.validation_status === 'needs_review' ? 'row-warn' : '')}">
                                     <td><input type="checkbox" data-inc="${i}" ${r._include !== false ? 'checked' : ''} /></td>
                                     <td><input class="input tabular" style="min-width:92px;padding:6px;" data-i="${i}" data-f="ma_hp" value="${esc(r.ma_hp || '')}" /></td>
                                     <td><input class="input" style="min-width:170px;padding:6px;" data-i="${i}" data-f="ten_mon" value="${esc(r.ten_mon || '')}" />${r._duplicate ? '<div class="xs"><span class="badge badge-orange">Trùng đã lưu</span></div>' : ''}</td>
-                                    <td><input class="input tabular" style="width:52px;padding:6px;" type="number" min="2" max="8" data-i="${i}" data-f="thu" value="${esc(r.thu || 2)}" /></td>
+                                    <td><select class="input" style="min-width:105px" data-i="${i}" data-f="thu"><option value="">Chọn thứ</option>${[2,3,4,5,6,7,8].map(d=>`<option value="${d}" ${Number(r.thu)===d?'selected':''}>${d===8?'Chủ nhật':'Thứ '+d}</option>`).join('')}</select></td>
                                     <td><input class="input tabular" style="width:86px;padding:6px;" data-i="${i}" data-f="tiet" value="${esc(Array.isArray(r.tiet) ? r.tiet.join(',') : (r.tiet || ''))}" /></td>
                                     <td><input class="input tabular" style="min-width:120px;padding:6px;" data-i="${i}" data-f="tuan" value="${esc(Array.isArray(r.tuan) ? r.tuan.join(',') : (r.tuan || ''))}" placeholder="1,2,3,5" /></td>
                                     <td><input class="input" style="width:86px;padding:6px;" data-i="${i}" data-f="phong" value="${esc(r.phong || '')}" /></td>
-                                    <td>${confBadge(r.confidence)}</td>
+                                    <td><input class="input" style="min-width:99px" data-i="${i}" data-f="nhom" value="${esc(r.nhom || '')}"/>${r.provisional?'Dự kiến':''}</td>
+                                    <td><input class="input" style="min-width:63px" type="number" min="1" max="30" data-i="${i}" data-f="tin_chi" value="${esc(r.tin_chi || '')}"/></td>
+                                    <td><input class="input" style="min-width:175px" data-i="${i}" data-f="giang_vien" value="${esc(r.giang_vien || '')}"/></td>
+                                    <td>${r.provisional ? 'Tra cứu' : confBadge(r.confidence)}</td>
                                     <td><button class="btn btn-danger btn-sm btn-icon" data-del="${i}" aria-label="Xóa dòng">${icon('trash-2')}</button></td>
                                 </tr>
                             `).join('')}
@@ -940,14 +1005,20 @@ export async function renderOcrCenter(container, navigate, params = {}) {
             });
         });
 
-        body.querySelectorAll('input[data-f]').forEach((inp) => {
+        body.querySelectorAll('input[data-f],select[data-f]').forEach((inp) => {
             const idx = Number(inp.dataset.i);
             const f = inp.dataset.f;
             inp.oninput = () => {
                 const row = state.editedRows[idx];
                 if (!row) return;
                 if (f === 'tiet' || f === 'tuan') {
-                    row[f] = inp.value.split(',').map((x) => parseInt(x.trim(), 10)).filter((n) => !Number.isNaN(n));
+                    row[f] = [...new Set(inp.value.split(/[,;]/).flatMap(v=>{
+                        const m=v.trim().match(/^(\d{1,2})(?:\s*[-–]\s*(\d{1,2}))?$/);
+                        if(!m || +m[1]<1 || +(m[2]||m[1])>(f==='tiet'?15:30) || +(m[2]||m[1])<+m[1]) return [NaN];
+                        return Array.from({length:+(m[2]||m[1])-Number(m[1])+1},(_,i)=>i+Number(m[1]));
+                    }))].sort((a,b)=>a-b);
+                    if(!inp.value.trim()) row[f]=[];
+                    if(f==='tiet'){ row.start='';row.end=''; }
                 } else if (f === 'thu' || f === 'tin_chi' || f === 'lan') {
                     row[f] = inp.value === '' ? null : Number(inp.value);
                 } else if (f === 'diem_10') {
