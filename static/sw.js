@@ -1,70 +1,104 @@
-/* Cache static files. API calls stay network-first and are never stored. */
-const CACHE = 'ued-static-v2';
+/* UED Calculate Service Worker v3 — offline-first app shell + deduplicated local reminders */
+const CACHE = 'ued-calculate-static-v6';
 const PRECACHE = [
     '/',
     '/offline.html',
     '/manifest.webmanifest',
-    '/static/style.css',
-    '/static/script.js',
-    '/static/boards.js',
-    '/static/academics-ui.js',
-    '/static/studio.js',
-    '/static/advise.js',
-    '/static/crop.js',
+    '/static/css/ued-calculate.css',
+    '/static/app/db.js',
+    '/static/app/calc-engine.js',
+    '/static/app/backup.js',
+    '/static/app/ui.js',
+    '/static/app/image-editor.js',
+    '/static/app/views/dashboard.js',
+    '/static/app/views/ocr-center.js',
+    '/static/app/views/timetable.js',
+    '/static/app/views/exams.js',
+    '/static/app/views/semesters.js',
+    '/static/app/views/grades.js',
+    '/static/app/views/simulator.js',
+    '/static/app/views/roadmap.js',
+    '/static/app/views/catalog.js',
+    '/static/app/views/reminders.js',
+    '/static/app/views/settings.js',
+    '/static/app/main.js',
     '/static/vendor/chart.umd.min.js',
+    '/static/vendor/lucide.min.js',
     '/static/vendor/qrcode.js',
-    '/static/ued-logo.png',
+        '/static/ued-logo.png',
     '/static/favicon.ico',
     '/static/favicon-32.png',
     '/static/apple-touch-icon.png',
 ];
 
 self.addEventListener('install', (event) => {
-    event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(PRECACHE)).then(() => self.skipWaiting()));
+    event.waitUntil(
+        caches.open(CACHE).then(async (cache) => {
+            await Promise.allSettled(PRECACHE.map((url) => cache.add(url)));
+        }).then(() => self.skipWaiting())
+    );
 });
 
 self.addEventListener('activate', (event) => {
-    event.waitUntil(caches.keys().then((keys) => Promise.all(
-        keys.filter((key) => key !== CACHE).map((key) => caches.delete(key))
-    )).then(() => self.clients.claim()));
+    event.waitUntil(
+        caches.keys()
+            .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+            .then(() => self.clients.claim())
+    );
 });
 
 self.addEventListener('notificationclick', (event) => {
     event.notification.close();
-    event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
-        if (list.length) return list[0].focus();
-        return self.clients.openWindow('/');
-    }));
+    const targetUrl = (event.notification.data && event.notification.data.url) || '/';
+    event.waitUntil(
+        self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
+            if (list.length) {
+                list[0].focus();
+                if (targetUrl.includes('#')) list[0].navigate(targetUrl).catch(() => {});
+                return;
+            }
+            return self.clients.openWindow(targetUrl);
+        })
+    );
 });
 
 let reminderItems = [];
+const firedKeys = new Set();
 let reminderTimer = null;
 
 function armReminders() {
     if (reminderTimer) clearTimeout(reminderTimer);
     const now = Date.now();
     let next = null;
-    reminderItems.forEach((item) => {
+    for (const item of reminderItems) {
+        const key = `${item.id || item.title}::${item.at}::${item.lead}`;
         const due = item.at - item.lead;
-        if (due <= now && now - due < 120000 && !item.fired) {
-            item.fired = true;
+        if (due <= now && now - due < 180000 && !firedKeys.has(key)) {
+            firedKeys.add(key);
             self.registration.showNotification(item.title, {
-                body: item.body,
+                body: item.body || '',
+                tag: key,
                 icon: '/static/ued-logo.png',
-            });
+                badge: '/static/favicon-32.png',
+                data: { url: item.url || '/#exams' },
+            }).catch(() => {});
         } else if (due > now && (next === null || due < next)) {
             next = due;
         }
-    });
+    }
     if (next !== null) {
-        reminderTimer = setTimeout(armReminders, Math.max(1000, Math.min(next - now, 30 * 60 * 1000)));
+        reminderTimer = setTimeout(armReminders, Math.max(1000, Math.min(next - now, 25 * 60 * 1000)));
     }
 }
 
 self.addEventListener('message', (event) => {
-    if (!event.data || event.data.type !== 'reminders') return;
-    reminderItems = event.data.items || [];
-    armReminders();
+    if (!event.data) return;
+    if (event.data.type === 'reminders') {
+        reminderItems = Array.isArray(event.data.items) ? event.data.items : [];
+        armReminders();
+    } else if (event.data.type === 'skipWaiting') {
+        self.skipWaiting();
+    }
 });
 
 self.addEventListener('fetch', (event) => {
@@ -72,24 +106,42 @@ self.addEventListener('fetch', (event) => {
     if (request.method !== 'GET') return;
     const url = new URL(request.url);
     if (url.origin !== self.location.origin) return;
+
     if (url.pathname.startsWith('/api/')) {
-        event.respondWith(fetch(request).catch(() => new Response(
-            JSON.stringify({ success: false, error: 'Không có mạng' }),
-            { status: 503, headers: { 'Content-Type': 'application/json' } }
-        )));
+        event.respondWith(
+            fetch(request).catch(() => new Response(
+                JSON.stringify({ success: false, offline: true, error: 'Đang ngoại tuyến — ứng dụng vẫn hoạt động với dữ liệu trên máy.' }),
+                { status: 503, headers: { 'Content-Type': 'application/json; charset=utf-8' } }
+            ))
+        );
         return;
     }
+
     if (request.mode === 'navigate') {
-        event.respondWith(fetch(request).catch(() => caches.match('/offline.html')));
+        event.respondWith(
+            fetch(request)
+                .then((response) => {
+                    if (response && response.ok) {
+                        const copy = response.clone();
+                        caches.open(CACHE).then((cache) => cache.put('/', copy));
+                    }
+                    return response;
+                })
+                .catch(async () => (await caches.match('/')) || (await caches.match('/offline.html')))
+        );
         return;
     }
+
     event.respondWith(
-        caches.match(request).then((cached) => cached || fetch(request).then((response) => {
-            if (response && response.ok && url.pathname.startsWith('/static/')) {
-                const copy = response.clone();
-                caches.open(CACHE).then((cache) => cache.put(request, copy));
-            }
-            return response;
-        }).catch(() => caches.match('/offline.html')))
+        caches.match(request).then((cached) => {
+            const network = fetch(request).then((response) => {
+                if (response && response.ok && (url.pathname.startsWith('/static/') || url.pathname === '/manifest.webmanifest')) {
+                    const copy = response.clone();
+                    caches.open(CACHE).then((cache) => cache.put(request, copy));
+                }
+                return response;
+            }).catch(() => cached || caches.match('/offline.html'));
+            return cached || network;
+        })
     );
 });

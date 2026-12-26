@@ -65,7 +65,11 @@ class TimetableParseTests(unittest.TestCase):
 
 
 def _font(size):
-    for path in ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",):
+    for path in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+    ):
         if os.path.exists(path):
             return ImageFont.truetype(path, size)
     return ImageFont.load_default()

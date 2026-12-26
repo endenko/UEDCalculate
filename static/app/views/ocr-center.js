@@ -1,0 +1,690 @@
+/**
+ * UED Calculate OCR Smart Center & Review Screen
+ * Supports 5 screenshot types: timetable, examination, transcript, cpa summary, grade summary.
+ * NEVER automatically saves extracted OCR results without explicit user confirmation!
+ */
+import {
+    bulkPut, deleteItem, ensureSemesterExists, getAll, getCurrentSemester,
+    getProfile, putItem, uid,
+} from '../db.js';
+import { PERIODS, letterFromScore10, ruleForCohort } from '../calc-engine.js';
+import { mountImageEditor } from '../image-editor.js';
+import { attachCourseAutocomplete, esc, icon, renderIcons, semesterFullLabel, toast } from '../ui.js';
+
+const OCR_MODES = [
+    { id: 'timetable', endpoint: '/api/ocr/timetable', title: 'Thời khóa biểu', desc: 'Nhận diện thứ, tiết, tuần học rời rạc, phòng', ic: 'calendar-days' },
+    { id: 'exam', endpoint: '/api/ocr/examination', title: 'Lịch thi', desc: 'Nhận diện ngày thi, giờ, phòng, SBD, hình thức', ic: 'file-clock' },
+    { id: 'transcript', endpoint: '/api/ocr/transcript', title: 'Bảng điểm', desc: 'Nhận diện môn học, số TC, điểm hệ 10 / chữ', ic: 'graduation-cap' },
+    { id: 'cpa', endpoint: '/api/ocr/cpa', title: 'Tóm tắt GPA/CPA', desc: 'Chỉ lấy chỉ số tổng kết — không bịa môn học', ic: 'award' },
+    { id: 'grade_summary', endpoint: '/api/ocr/grade-summary', title: 'Điểm thành phần', desc: 'Nhận diện chuyên cần, BP, GK, CK học phần', ic: 'percent' },
+];
+
+export async function renderOcrCenter(container, navigate, params = {}) {
+    const [semesters, profile] = await Promise.all([getAll('semesters'), getProfile()]);
+    const currentSem = await getCurrentSemester();
+
+    const state = {
+        mode: OCR_MODES.some((m) => m.id === params.type) ? params.type : 'timetable',
+        step: 'pick', // pick | edit | loading | review
+        rawFile: null,
+        processedFile: null,
+        result: null,
+        error: '',
+        keepImage: false,
+        targetSemesterId: currentSem?.semesterId || (semesters[0]?.semesterId || ''),
+        editedRows: [],
+        editedSummary: null,
+    };
+
+    async function readAsDataUrl(file) {
+        return new Promise((resolve) => {
+            const fr = new FileReader();
+            fr.onload = () => resolve(fr.result);
+            fr.onerror = () => resolve(null);
+            fr.readAsDataURL(file);
+        });
+    }
+
+    async function markDuplicates() {
+        const semId = state.targetSemesterId;
+        if (state.mode === 'timetable') {
+            const existing = (await getAll('timetables')).filter((t) => t.semesterId === semId);
+            const keys = new Set(existing.map((t) => `${(t.courseCode || t.courseName || '').toLowerCase()}|${t.weekday}|${t.startTime}`));
+            state.editedRows.forEach((r) => {
+                const k = `${(r.ma_hp || r.ten_mon || '').toLowerCase()}|${r.thu || 2}|${r.start || ''}`;
+                r._duplicate = keys.has(k);
+                r._include = !r._duplicate;
+            });
+        } else if (state.mode === 'exam') {
+            const existing = (await getAll('examinations')).filter((e) => e.semesterId === semId);
+            const keys = new Set(existing.map((e) => `${(e.courseCode || e.courseName || '').toLowerCase()}|${e.examDate}|${e.startTime}`));
+            state.editedRows.forEach((r) => {
+                let iso = r.iso_date || '';
+                if (!iso && r.ngay && /^\d{2}-\d{2}-\d{4}$/.test(r.ngay)) {
+                    const [d, m, y] = r.ngay.split('-');
+                    iso = `${y}-${m}-${d}`;
+                }
+                const k = `${(r.ma_hp || r.ten_mon || '').toLowerCase()}|${iso}|${r.gio || ''}`;
+                r._duplicate = keys.has(k);
+                r._include = !r._duplicate;
+            });
+        } else if (state.mode === 'transcript') {
+            const existing = (await getAll('student_courses')).filter((c) => c.semesterId === semId);
+            const keys = new Set(existing.map((c) => `${(c.courseCode || c.courseName || '').toLowerCase()}|${c.attemptNumber || 1}`));
+            state.editedRows.forEach((r) => {
+                const k = `${(r.ma_hp || (r.ten_mon || '')).toLowerCase()}|${Number(r.lan) || 1}`;
+                r._duplicate = keys.has(k);
+                r._include = !r._duplicate;
+            });
+        }
+    }
+
+    async function runOcr(processedFile, rawFile) {
+        state.processedFile = processedFile;
+        state.rawFile = rawFile;
+        state.step = 'loading';
+        state.error = '';
+        paint();
+
+        const modeMeta = OCR_MODES.find((m) => m.id === state.mode) || OCR_MODES[0];
+        const fd = new FormData();
+        fd.append('file_anh', processedFile);
+        fd.append('mode', state.mode);
+
+        try {
+            const res = await fetch(modeMeta.endpoint, { method: 'POST', body: fd });
+            const json = await res.json().catch(() => ({ success: false, error: `Lỗi máy chủ (${res.status})` }));
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || 'Không thể xử lý ảnh OCR. Vui lòng thử ảnh rõ nét hơn.');
+            }
+            state.result = json;
+
+            // Pre-select semester if OCR confidently detected one
+            const termObj = json.term || (json.meta && (json.meta.nam_hoc || json.meta.hoc_ky) ? { nam_hoc: json.meta.nam_hoc, hoc_ky: json.meta.hoc_ky } : null);
+            if (termObj && termObj.nam_hoc && termObj.hoc_ky) {
+                const matchSem = semesters.find((s) => s.academicYear === termObj.nam_hoc && s.semesterType === String(termObj.hoc_ky));
+                if (matchSem) state.targetSemesterId = matchSem.semesterId;
+            }
+
+            state.editedRows = Array.isArray(json.rows) ? json.rows.map((r) => ({ ...r, _include: true })) : [];
+            if (state.mode === 'transcript' && !state.editedRows.length && Array.isArray(json.data)) {
+                state.editedRows = json.data.map((r) => ({ ...r, _include: true }));
+            }
+            state.editedSummary = json.summary ? { ...json.summary } : null;
+            await markDuplicates();
+            state.step = 'review';
+            paint();
+        } catch (err) {
+            state.error = err.message || 'Lỗi kết nối OCR.';
+            state.step = 'pick';
+            paint();
+            toast(state.error, 'error', 4500);
+        }
+    }
+
+    async function saveConfirmed() {
+        const semList = await getAll('semesters');
+        let sem = semList.find((s) => s.semesterId === state.targetSemesterId);
+        if (!sem) {
+            sem = await ensureSemesterExists('2026-2027', '1');
+        }
+        const activeRows = state.editedRows.filter((r) => r._include !== false);
+        const origDataUrl = state.keepImage && state.rawFile ? await readAsDataUrl(state.rawFile) : null;
+        let savedCount = 0;
+
+        if (state.mode === 'timetable') {
+            const existing = (await getAll('timetables')).filter((t) => t.semesterId === sem.semesterId);
+            const dupKeys = new Set(existing.map((t) => `${t.courseCode || t.courseName}|${t.weekday}|${t.startTime}`));
+            const palette = ['#E8F0FF', '#EEE8FF', '#FEF5DC', '#FDE8EA', '#DCF4EE', '#E6F4FE'];
+            const toAdd = [];
+            activeRows.forEach((r, idx) => {
+                const key = `${r.ma_hp || r.ten_mon}|${r.thu || 2}|${r.start || ''}`;
+                if (!r.ten_mon && !r.ma_hp) return;
+                if (dupKeys.has(key)) return;
+                dupKeys.add(key);
+                const periods = Array.isArray(r.tiet) ? r.tiet : String(r.tiet || '').split(',').map(Number).filter(Boolean);
+                const weeks = Array.isArray(r.tuan) ? r.tuan : String(r.tuan || '').split(',').map(Number).filter(Boolean);
+                const startT = r.start || (periods.length && PERIODS[periods[0]] ? PERIODS[periods[0]][0] : '07:00');
+                const endT = r.end || (periods.length && PERIODS[periods[periods.length - 1]] ? PERIODS[periods[periods.length - 1]][1] : '08:45');
+                toAdd.push({
+                    timetableId: uid('tt'),
+                    semesterId: sem.semesterId,
+                    courseCode: r.ma_hp || '',
+                    courseName: r.ten_mon || r.ma_hp || 'Học phần',
+                    classroom: r.phong || '',
+                    weekday: Number(r.thu) || 2,
+                    periods,
+                    startPeriod: periods[0] || null,
+                    endPeriod: periods[periods.length - 1] || null,
+                    startTime: startT,
+                    endTime: endT,
+                    studyWeeks: weeks,
+                    lecturer: r.giang_vien || '',
+                    classType: r.loai_hp || 'Lý thuyết',
+                    color: palette[idx % palette.length],
+                    sourceImageId: state.keepImage ? 'ocr' : '',
+                });
+            });
+            if (state.result?.meta?.week_start) {
+                sem.weekStartDate = state.result.meta.week_start;
+                await putItem('semesters', sem, true);
+            }
+            await bulkPut('timetables', toAdd);
+            savedCount = toAdd.length;
+        } else if (state.mode === 'exam') {
+            const existing = (await getAll('examinations')).filter((e) => e.semesterId === sem.semesterId);
+            const dupKeys = new Set(existing.map((e) => `${e.courseCode || e.courseName}|${e.examDate}|${e.startTime}`));
+            const toAdd = [];
+            activeRows.forEach((r) => {
+                let iso = r.iso_date || '';
+                if (!iso && r.ngay && /^\d{2}-\d{2}-\d{4}$/.test(r.ngay)) {
+                    const [d, m, y] = r.ngay.split('-');
+                    iso = `${y}-${m}-${d}`;
+                }
+                const key = `${r.ma_hp || r.ten_mon}|${iso}|${r.gio || ''}`;
+                if (!r.ten_mon && !r.ma_hp) return;
+                if (dupKeys.has(key)) return;
+                dupKeys.add(key);
+                toAdd.push({
+                    examId: uid('ex'),
+                    semesterId: sem.semesterId,
+                    courseCode: r.ma_hp || '',
+                    courseName: r.ten_mon || r.ma_hp || 'Môn thi',
+                    examDate: iso,
+                    startTime: r.gio || '07:30',
+                    endTime: '',
+                    classroom: r.phong || '',
+                    sbd: r.sbd || '',
+                    examMethod: r.hinh_thuc || '',
+                    examType: r.ky_thi || 'Cuối kỳ',
+                    notes: '',
+                    status: 'upcoming',
+                    reminderLeads: ['7d', '3d', '1d', '3h', '30m'],
+                });
+            });
+            await bulkPut('examinations', toAdd);
+            savedCount = toAdd.length;
+        } else if (state.mode === 'transcript') {
+            const rule = ruleForCohort(profile?.cohort);
+            const existing = (await getAll('student_courses')).filter((c) => c.semesterId === sem.semesterId);
+            const dupKeys = new Set(existing.map((c) => `${c.courseCode || c.courseName.toLowerCase()}|${c.attemptNumber || 1}`));
+            const toAdd = [];
+            activeRows.forEach((r) => {
+                if (!r.ten_mon) return;
+                const attempt = Number(r.lan) || 1;
+                const key = `${r.ma_hp || r.ten_mon.toLowerCase()}|${attempt}`;
+                if (dupKeys.has(key)) return;
+                dupKeys.add(key);
+                const s10 = r.diem_10 !== null && r.diem_10 !== undefined && r.diem_10 !== '' ? Number(r.diem_10) : null;
+                let letter = r.diem_he_4 || '';
+                let gp = null;
+                if (s10 !== null && !Number.isNaN(s10)) {
+                    const conv = letterFromScore10(s10, rule);
+                    if (!letter) letter = conv.letter;
+                    gp = conv.points;
+                }
+                const status = r.course_status === 'in_progress' || (!letter && s10 === null)
+                    ? 'in_progress'
+                    : (letter === 'F' ? 'failed' : (r.course_status === 'completed_suggested' ? 'completed' : (r.course_status || 'completed')));
+                toAdd.push({
+                    recordId: uid('sc'),
+                    semesterId: sem.semesterId,
+                    academicYear: sem.academicYear,
+                    semesterType: sem.semesterType,
+                    courseCode: r.ma_hp || '',
+                    courseName: r.ten_mon,
+                    credits: Number(r.tin_chi) || 3,
+                    score10: s10,
+                    letterGrade: letter,
+                    gradePoint: gp,
+                    courseStatus: status,
+                    attemptNumber: attempt,
+                    source: 'ocr_transcript',
+                });
+            });
+            await bulkPut('student_courses', toAdd);
+            savedCount = toAdd.length;
+        } else if (state.mode === 'cpa') {
+            const p = await getProfile();
+            p.summarySnapshot = {
+                ...state.editedSummary,
+                semesterId: sem.semesterId,
+                confirmedAt: new Date().toISOString(),
+            };
+            await putItem('student_profile', p);
+            savedCount = 1;
+        } else if (state.mode === 'grade_summary') {
+            const rule = ruleForCohort(profile?.cohort);
+            const sum = state.editedSummary || {};
+            const s10 = sum.diem_10 !== null && sum.diem_10 !== undefined && sum.diem_10 !== '' ? Number(sum.diem_10) : null;
+            const conv = s10 !== null ? letterFromScore10(s10, rule) : { letter: sum.diem_chu || '', points: null };
+            await putItem('student_courses', {
+                recordId: uid('sc'),
+                semesterId: sem.semesterId,
+                academicYear: sem.academicYear,
+                semesterType: sem.semesterType,
+                courseCode: sum.ma_hp || '',
+                courseName: sum.ten_mon || sum.ma_hp || 'Học phần từ OCR',
+                credits: Number(sum.tin_chi) || 3,
+                bp: sum.bp !== '' && sum.bp != null ? Number(sum.bp) : null,
+                gk: sum.gk !== '' && sum.gk != null ? Number(sum.gk) : null,
+                ck: sum.ck !== '' && sum.ck != null ? Number(sum.ck) : null,
+                score10: s10,
+                letterGrade: sum.diem_chu || conv.letter,
+                gradePoint: conv.points,
+                courseStatus: (s10 === null && !sum.diem_chu) ? 'in_progress' : ((sum.diem_chu || conv.letter) === 'F' ? 'failed' : 'completed'),
+                attemptNumber: 1,
+                source: 'ocr_grade_summary',
+            });
+            savedCount = 1;
+        }
+
+        // Save OCR job audit log (original image retained ONLY if user opted in)
+        await putItem('ocr_jobs', {
+            ocrJobId: uid('ocr'),
+            imageType: state.mode,
+            originalImage: origDataUrl,
+            processingStatus: 'confirmed',
+            extractedData: state.mode === 'cpa' || state.mode === 'grade_summary' ? state.editedSummary : activeRows,
+            confidence: state.result?.confidence || 0,
+            semesterId: sem.semesterId,
+        });
+
+        toast(`Đã xác nhận và lưu ${savedCount} bản ghi vào ${semesterFullLabel(sem)}!`, 'success');
+        if (state.mode === 'timetable') navigate('timetable');
+        else if (state.mode === 'exam') navigate('exams');
+        else navigate('grades');
+    }
+
+    function paint() {
+        const modeObj = OCR_MODES.find((m) => m.id === state.mode) || OCR_MODES[0];
+        container.innerHTML = `
+            <section class="hero-blue">
+                <div class="hero-meta">Nhận diện ảnh chụp màn hình cổng thông tin sinh viên UED</div>
+                <h1 class="hero-title">Trung tâm OCR thông minh</h1>
+                <div class="small" style="opacity:0.9;margin-top:6px;">Chọn loại ảnh → Cắt / chỉnh sáng → Kiểm tra &amp; xác nhận trước khi lưu. Ứng dụng <strong>không bao giờ</strong> tự lưu dữ liệu chưa được kiểm tra.</div>
+            </section>
+
+            <!-- 5 Mode Cards -->
+            <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:16px;">
+                ${OCR_MODES.map((m) => `
+                    <button class="kpi-card" data-mode="${m.id}" style="text-align:left;border:${state.mode === m.id ? '2px solid var(--blue)' : '1px solid var(--border)'};background:${state.mode === m.id ? 'var(--blue-light)' : 'var(--card)'};">
+                        <div class="row" style="gap:8px;margin-bottom:4px;">
+                            <span class="quick-icon ${state.mode === m.id ? 'yellow' : ''}" style="width:30px;height:30px;">${icon(m.ic)}</span>
+                            <strong style="font-size:13.5px;">${esc(m.title)}</strong>
+                        </div>
+                        <div class="xs muted">${esc(m.desc)}</div>
+                    </button>
+                `).join('')}
+            </div>
+
+            ${state.error ? `<div class="error-strip" style="margin-bottom:14px;">${icon('alert-circle')} ${esc(state.error)}</div>` : ''}
+
+            <div id="ocrStage"></div>
+        `;
+        renderIcons(container);
+
+        container.querySelectorAll('[data-mode]').forEach((btn) => {
+            btn.onclick = () => {
+                state.mode = btn.dataset.mode;
+                state.step = 'pick';
+                state.error = '';
+                paint();
+            };
+        });
+
+        const stage = container.querySelector('#ocrStage');
+
+        if (state.step === 'pick') {
+            stage.innerHTML = `
+                <div class="card">
+                    <div class="dropzone" id="ocrDrop">
+                        <div class="quick-icon" style="width:52px;height:52px;margin:0 auto 10px;">${icon('upload-cloud')}</div>
+                        <div class="fw-800" style="font-size:16px;">Tải ảnh ${esc(modeObj.title)} lên để quét OCR</div>
+                        <div class="small muted" style="margin:6px 0 14px;">Hỗ trợ JPG, JPEG, PNG, WebP, HEIC (từ iPhone). Kéo thả ảnh vào đây trên máy tính.</div>
+                        <div class="row" style="justify-content:center;">
+                            <label class="btn btn-primary">${icon('image')} Chọn từ thư viện<input type="file" id="fileGallery" accept="image/*" hidden /></label>
+                            <label class="btn btn-yellow">${icon('camera')} Chụp bằng camera<input type="file" id="fileCamera" accept="image/*" capture="environment" hidden /></label>
+                        </div>
+                    </div>
+                    <div class="warn-strip" style="margin-top:14px;">
+                        ${icon('info')}
+                        <span>Lưu ý bảo mật trên iOS/Android: ứng dụng chỉ đọc ảnh chụp màn hình bạn chọn từ thư viện hoặc camera, không tự đọc màn hình ứng dụng khác.</span>
+                    </div>
+                </div>
+            `;
+            renderIcons(stage);
+
+            const handleFile = (f) => {
+                if (!f) return;
+                state.rawFile = f;
+                state.step = 'edit';
+                paint();
+            };
+            stage.querySelector('#fileGallery').onchange = (e) => handleFile(e.target.files?.[0]);
+            stage.querySelector('#fileCamera').onchange = (e) => handleFile(e.target.files?.[0]);
+            const dz = stage.querySelector('#ocrDrop');
+            dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('drag'); };
+            dz.ondragleave = () => dz.classList.remove('drag');
+            dz.ondrop = (e) => {
+                e.preventDefault();
+                dz.classList.remove('drag');
+                handleFile(e.dataTransfer.files?.[0]);
+            };
+
+            // Render OCR Scan History (ocr_jobs)
+            getAll('ocr_jobs').then((jobs) => {
+                if (!jobs.length || state.step !== 'pick') return;
+                const sorted = jobs.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))).slice(0, 8);
+                const histEl = document.createElement('div');
+                histEl.className = 'card';
+                histEl.style.marginTop = '16px';
+                const modeLabel = (id) => (OCR_MODES.find((m) => m.id === id) || {}).title || id;
+                histEl.innerHTML = `
+                    <div class="card-title"><span>Lịch sử quét OCR gần đây (${jobs.length})</span></div>
+                    <div class="stack" style="gap:8px;">
+                        ${sorted.map((j) => {
+                            const cnt = Array.isArray(j.extractedData) ? `${j.extractedData.length} dòng` : 'Tóm tắt';
+                            return `
+                                <div class="row-between" style="border:1px solid var(--border);border-radius:12px;padding:8px 12px;">
+                                    <div class="row" style="gap:10px;min-width:0;">
+                                        ${j.originalImage ? `<img src="${esc(j.originalImage)}" alt="Ảnh OCR" style="width:40px;height:40px;object-fit:cover;border-radius:8px;border:1px solid var(--border);" />` : `<span class="quick-icon" style="width:36px;height:36px;">${icon('file-text')}</span>`}
+                                        <div style="min-width:0;">
+                                            <div class="fw-700 small">${esc(modeLabel(j.imageType))} · ${cnt}</div>
+                                            <div class="xs muted tabular">${esc((j.createdAt || '').replace('T', ' ').slice(0, 16))} · Độ tin cậy ${j.confidence || 0}%</div>
+                                        </div>
+                                    </div>
+                                    <button class="btn btn-outline btn-sm btn-icon" data-del-job="${esc(j.ocrJobId)}" aria-label="Xóa lịch sử">${icon('trash-2')}</button>
+                                </div>
+                            `;
+                        }).join('')}
+                    </div>
+                `;
+                stage.appendChild(histEl);
+                renderIcons(histEl);
+                histEl.querySelectorAll('[data-del-job]').forEach((btn) => {
+                    btn.onclick = async () => {
+                        await deleteItem('ocr_jobs', btn.dataset.delJob);
+                        toast('Đã xóa mục lịch sử OCR', 'success');
+                        paint();
+                    };
+                });
+            }).catch(() => {});
+            return;
+        }
+
+        if (state.step === 'edit') {
+            mountImageEditor(stage, state.rawFile, {
+                onCancel: () => { state.step = 'pick'; paint(); },
+                onConfirm: (processed, raw) => runOcr(processed, raw),
+            });
+            return;
+        }
+
+        if (state.step === 'loading') {
+            stage.innerHTML = `
+                <div class="card empty-state">
+                    <div class="empty-icon">${icon('scan-text')}</div>
+                    <h4>Đang nhận diện ${esc(modeObj.title)}...</h4>
+                    <p>Hệ thống đang tiền xử lý ảnh, dựng bảng theo tọa độ và đối chiếu danh mục học phần UED.</p>
+                </div>
+            `;
+            renderIcons(stage);
+            return;
+        }
+
+        // Step: review
+        const warnings = state.result?.warnings || [];
+        const semOptions = semesters.map((s) => `<option value="${esc(s.semesterId)}" ${s.semesterId === state.targetSemesterId ? 'selected' : ''}>${esc(semesterFullLabel(s))}</option>`).join('');
+
+        stage.innerHTML = `
+            <div class="card stack">
+                <div class="row-between">
+                    <div>
+                        <h3 style="margin:0;">Xem &amp; chỉnh sửa kết quả OCR (${esc(modeObj.title)})</h3>
+                        <div class="xs muted">Engine: ${esc(state.result?.engine || 'rapidocr-onnx')} · Hãy kiểm tra các ô tô vàng trước khi nhấn Xác nhận &amp; Lưu.</div>
+                    </div>
+                    <div class="row">
+                        <button class="btn btn-outline btn-sm" id="btnReprocess">${icon('rotate-cw')} Xử lý lại ảnh</button>
+                        <button class="btn btn-outline btn-sm" id="btnNewScan">${icon('image-plus')} Ảnh khác</button>
+                    </div>
+                </div>
+
+                ${warnings.map((w) => `<div class="warn-strip">${icon('alert-triangle')}<span>${esc(w)}</span></div>`).join('')}
+
+                <div class="form-grid" style="align-items:end;">
+                    <div class="field">
+                        <label>Lưu vào học kỳ (bắt buộc xác nhận)</label>
+                        <select class="select" id="ocrTargetSem">${semOptions}</select>
+                    </div>
+                    <label class="row small" style="cursor:pointer;padding-bottom:10px;">
+                        <input type="checkbox" id="chkKeepImg" ${state.keepImage ? 'checked' : ''} />
+                        Lưu giữ ảnh gốc trong lịch sử OCR trên máy
+                    </label>
+                </div>
+
+                <div id="ocrReviewBody"></div>
+
+                <div class="row-between" style="padding-top:8px;border-top:1px solid var(--border);">
+                    <button class="btn btn-outline" id="btnCancelReview">Hủy bỏ</button>
+                    <button class="btn btn-success" id="btnConfirmSave">${icon('check')} Xác nhận &amp; Lưu</button>
+                </div>
+            </div>
+        `;
+        renderIcons(stage);
+
+        stage.querySelector('#ocrTargetSem').onchange = async (e) => {
+            state.targetSemesterId = e.target.value;
+            await markDuplicates();
+            paint();
+        };
+        stage.querySelector('#chkKeepImg').onchange = (e) => { state.keepImage = e.target.checked; };
+        stage.querySelector('#btnReprocess').onclick = () => { state.step = 'edit'; paint(); };
+        stage.querySelector('#btnNewScan').onclick = () => { state.step = 'pick'; paint(); };
+        stage.querySelector('#btnCancelReview').onclick = () => { state.step = 'pick'; paint(); };
+        stage.querySelector('#btnConfirmSave').onclick = () => saveConfirmed().catch((e) => toast(e.message, 'error'));
+
+        const body = stage.querySelector('#ocrReviewBody');
+
+        if (state.mode === 'cpa') {
+            const s = state.editedSummary || {};
+            body.innerHTML = `
+                <div class="form-grid">
+                    <div class="field"><label>CPA tích lũy (hệ 4)</label><input class="input tabular" data-sk="cpa_4" type="number" step="0.01" min="0" max="4" value="${esc(s.cpa_4 ?? '')}" /></div>
+                    <div class="field"><label>GPA học kỳ (hệ 4)</label><input class="input tabular" data-sk="gpa_4" type="number" step="0.01" min="0" max="4" value="${esc(s.gpa_4 ?? '')}" /></div>
+                    <div class="field"><label>CPA tích lũy (hệ 10)</label><input class="input tabular" data-sk="cpa_10" type="number" step="0.01" min="0" max="10" value="${esc(s.cpa_10 ?? '')}" /></div>
+                    <div class="field"><label>GPA học kỳ (hệ 10)</label><input class="input tabular" data-sk="gpa_10" type="number" step="0.01" min="0" max="10" value="${esc(s.gpa_10 ?? '')}" /></div>
+                    <div class="field"><label>Tín chỉ tích lũy</label><input class="input tabular" data-sk="accumulated_credits" type="number" min="0" value="${esc(s.accumulated_credits ?? '')}" /></div>
+                    <div class="field"><label>Tín chỉ nợ / không đạt</label><input class="input tabular" data-sk="failed_credits" type="number" min="0" value="${esc(s.failed_credits ?? '')}" /></div>
+                    <div class="field"><label>Xếp loại học lực</label><input class="input" data-sk="classification" value="${esc(s.classification ?? '')}" placeholder="Xuất sắc / Giỏi / Khá..." /></div>
+                </div>
+            `;
+            body.querySelectorAll('[data-sk]').forEach((inp) => {
+                inp.oninput = () => {
+                    state.editedSummary = state.editedSummary || {};
+                    state.editedSummary[inp.dataset.sk] = inp.type === 'number' ? (inp.value === '' ? null : Number(inp.value)) : inp.value;
+                };
+            });
+            return;
+        }
+
+        if (state.mode === 'grade_summary') {
+            const s = state.editedSummary || {};
+            body.innerHTML = `
+                <div class="form-grid">
+                    <div class="field"><label>Tên học phần</label><input class="input" id="gsCourseName" data-sk="ten_mon" value="${esc(s.ten_mon ?? '')}" placeholder="Tìm tên môn..." /></div>
+                    <div class="field"><label>Mã học phần</label><input class="input tabular" data-sk="ma_hp" value="${esc(s.ma_hp ?? '')}" /></div>
+                    <div class="field"><label>Tín chỉ</label><input class="input tabular" data-sk="tin_chi" type="number" min="1" max="15" value="${esc(s.tin_chi ?? 3)}" /></div>
+                    <div class="field"><label>Chuyên cần</label><input class="input tabular" data-sk="chuyen_can" type="number" step="0.1" min="0" max="10" value="${esc(s.chuyen_can ?? '')}" /></div>
+                    <div class="field"><label>Điểm bộ phận (BP)</label><input class="input tabular" data-sk="bp" type="number" step="0.1" min="0" max="10" value="${esc(s.bp ?? '')}" /></div>
+                    <div class="field"><label>Điểm giữa kỳ (GK)</label><input class="input tabular" data-sk="gk" type="number" step="0.1" min="0" max="10" value="${esc(s.gk ?? '')}" /></div>
+                    <div class="field"><label>Điểm cuối kỳ (CK)</label><input class="input tabular" data-sk="ck" type="number" step="0.1" min="0" max="10" value="${esc(s.ck ?? '')}" /></div>
+                    <div class="field"><label>Tổng kết (hệ 10)</label><input class="input tabular" data-sk="diem_10" type="number" step="0.1" min="0" max="10" value="${esc(s.diem_10 ?? '')}" /></div>
+                </div>
+            `;
+            body.querySelectorAll('[data-sk]').forEach((inp) => {
+                inp.oninput = () => {
+                    state.editedSummary = state.editedSummary || {};
+                    state.editedSummary[inp.dataset.sk] = inp.type === 'number' ? (inp.value === '' ? null : Number(inp.value)) : inp.value;
+                };
+            });
+            attachCourseAutocomplete(body.querySelector('#gsCourseName'), (picked) => {
+                state.editedSummary.ten_mon = picked.ten_mon;
+                state.editedSummary.ma_hp = picked.ma_hp || '';
+                state.editedSummary.tin_chi = picked.tin_chi || 3;
+                body.querySelector('#gsCourseName').value = picked.ten_mon;
+                body.querySelector('[data-sk="ma_hp"]').value = picked.ma_hp || '';
+                body.querySelector('[data-sk="tin_chi"]').value = picked.tin_chi || 3;
+            });
+            return;
+        }
+
+        // Table review for timetable, exam, transcript
+        if (!state.editedRows.length) {
+            body.innerHTML = `<div class="empty-state"><p>Không tách được dòng dữ liệu nào. Bạn có thể nhấn <strong>Xử lý lại ảnh</strong> để cắt sát bảng hơn hoặc thêm thủ công ở màn hình chính.</p></div>`;
+            return;
+        }
+
+        const confBadge = (c) => {
+            const n = Number(c || 0);
+            const cls = n >= 80 ? 'badge-green' : (n >= 60 ? 'badge-orange' : 'badge-red');
+            return `<span class="badge ${cls} tabular">${n}%</span>`;
+        };
+
+        const dupCount = state.editedRows.filter((r) => r._duplicate).length;
+        const toolbarHtml = `
+            <div class="row-between" style="margin-bottom:8px;">
+                <div class="row" style="gap:8px;">
+                    <button type="button" class="btn btn-outline btn-sm" id="btnOcrSelectAll">Chọn tất cả</button>
+                    ${dupCount ? `<button type="button" class="btn btn-soft btn-sm" id="btnOcrSkipDups">Bỏ ${dupCount} dòng trùng</button>` : ''}
+                </div>
+                <span class="xs muted">Đang chọn <strong>${state.editedRows.filter((r) => r._include !== false).length}/${state.editedRows.length}</strong> dòng để lưu</span>
+            </div>
+        `;
+
+        if (state.mode === 'timetable') {
+            body.innerHTML = toolbarHtml + `
+                <div class="table-wrap">
+                    <table class="data-table">
+                        <thead><tr><th>Lưu</th><th>Mã HP</th><th>Tên học phần</th><th>Thứ</th><th>Tiết</th><th>Tuần học</th><th>Phòng</th><th>Độ tin cậy</th><th></th></tr></thead>
+                        <tbody>
+                            ${state.editedRows.map((r, i) => `
+                                <tr class="${r._duplicate ? 'row-warn' : ((r.confidence || 70) < 65 || r.validation_status === 'needs_review' ? 'row-warn' : '')}">
+                                    <td><input type="checkbox" data-inc="${i}" ${r._include !== false ? 'checked' : ''} /></td>
+                                    <td><input class="input tabular" style="min-width:92px;padding:6px;" data-i="${i}" data-f="ma_hp" value="${esc(r.ma_hp || '')}" /></td>
+                                    <td><input class="input" style="min-width:170px;padding:6px;" data-i="${i}" data-f="ten_mon" value="${esc(r.ten_mon || '')}" />${r._duplicate ? '<div class="xs"><span class="badge badge-orange">Trùng đã lưu</span></div>' : ''}</td>
+                                    <td><input class="input tabular" style="width:52px;padding:6px;" type="number" min="2" max="8" data-i="${i}" data-f="thu" value="${esc(r.thu || 2)}" /></td>
+                                    <td><input class="input tabular" style="width:86px;padding:6px;" data-i="${i}" data-f="tiet" value="${esc(Array.isArray(r.tiet) ? r.tiet.join(',') : (r.tiet || ''))}" /></td>
+                                    <td><input class="input tabular" style="min-width:120px;padding:6px;" data-i="${i}" data-f="tuan" value="${esc(Array.isArray(r.tuan) ? r.tuan.join(',') : (r.tuan || ''))}" placeholder="1,2,3,5" /></td>
+                                    <td><input class="input" style="width:86px;padding:6px;" data-i="${i}" data-f="phong" value="${esc(r.phong || '')}" /></td>
+                                    <td>${confBadge(r.confidence)}</td>
+                                    <td><button class="btn btn-danger btn-sm btn-icon" data-del="${i}" aria-label="Xóa dòng">${icon('trash-2')}</button></td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+            `;
+        } else if (state.mode === 'exam') {
+            body.innerHTML = toolbarHtml + `
+                <div class="table-wrap">
+                    <table class="data-table">
+                        <thead><tr><th>Lưu</th><th>Mã HP</th><th>Môn thi</th><th>Ngày thi</th><th>Giờ</th><th>Phòng</th><th>SBD</th><th>Hình thức</th><th>Độ tin cậy</th><th></th></tr></thead>
+                        <tbody>
+                            ${state.editedRows.map((r, i) => `
+                                <tr class="${r._duplicate ? 'row-warn' : ((r.confidence || 70) < 65 || r.validation_status === 'needs_review' ? 'row-warn' : '')}">
+                                    <td><input type="checkbox" data-inc="${i}" ${r._include !== false ? 'checked' : ''} /></td>
+                                    <td><input class="input tabular" style="min-width:88px;padding:6px;" data-i="${i}" data-f="ma_hp" value="${esc(r.ma_hp || '')}" /></td>
+                                    <td><input class="input" style="min-width:160px;padding:6px;" data-i="${i}" data-f="ten_mon" value="${esc(r.ten_mon || '')}" />${r._duplicate ? '<div class="xs"><span class="badge badge-orange">Trùng đã lưu</span></div>' : ''}</td>
+                                    <td><input class="input tabular" style="width:130px;padding:6px;" type="date" data-i="${i}" data-f="iso_date" value="${esc(r.iso_date || (r.ngay && r.ngay.includes('-') && r.ngay.length === 10 ? r.ngay.split('-').reverse().join('-') : ''))}" /></td>
+                                    <td><input class="input tabular" style="width:84px;padding:6px;" type="time" data-i="${i}" data-f="gio" value="${esc(r.gio || '')}" /></td>
+                                    <td><input class="input" style="width:86px;padding:6px;" data-i="${i}" data-f="phong" value="${esc(r.phong || '')}" /></td>
+                                    <td><input class="input tabular" style="width:66px;padding:6px;" data-i="${i}" data-f="sbd" value="${esc(r.sbd || '')}" /></td>
+                                    <td><input class="input" style="width:110px;padding:6px;" data-i="${i}" data-f="hinh_thuc" value="${esc(r.hinh_thuc || '')}" /></td>
+                                    <td>${confBadge(r.confidence)}</td>
+                                    <td><button class="btn btn-danger btn-sm btn-icon" data-del="${i}" aria-label="Xóa dòng">${icon('trash-2')}</button></td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+            `;
+        } else {
+            body.innerHTML = toolbarHtml + `
+                <div class="table-wrap">
+                    <table class="data-table">
+                        <thead><tr><th>Lưu</th><th>Mã HP</th><th>Tên học phần</th><th>TC</th><th>Điểm 10</th><th>Chữ</th><th>Lần</th><th>Độ tin cậy</th><th></th></tr></thead>
+                        <tbody>
+                            ${state.editedRows.map((r, i) => `
+                                <tr class="${r._duplicate ? 'row-warn' : ((r.confidence || 70) < 65 || r.validation_status === 'needs_review' ? 'row-warn' : '')}">
+                                    <td><input type="checkbox" data-inc="${i}" ${r._include !== false ? 'checked' : ''} /></td>
+                                    <td><input class="input tabular" style="min-width:88px;padding:6px;" data-i="${i}" data-f="ma_hp" value="${esc(r.ma_hp || '')}" /></td>
+                                    <td><input class="input" style="min-width:170px;padding:6px;" data-i="${i}" data-f="ten_mon" value="${esc(r.ten_mon || '')}" />${r._duplicate ? '<div class="xs"><span class="badge badge-orange">Trùng đã lưu</span></div>' : ''}</td>
+                                    <td><input class="input tabular" style="width:52px;padding:6px;" type="number" min="1" max="15" data-i="${i}" data-f="tin_chi" value="${esc(r.tin_chi ?? 3)}" /></td>
+                                    <td><input class="input tabular" style="width:68px;padding:6px;" type="number" step="0.1" min="0" max="10" data-i="${i}" data-f="diem_10" value="${esc(r.diem_10 ?? '')}" /></td>
+                                    <td><input class="input" style="width:58px;padding:6px;" data-i="${i}" data-f="diem_he_4" value="${esc(r.diem_he_4 || '')}" /></td>
+                                    <td><input class="input tabular" style="width:50px;padding:6px;" type="number" min="1" max="5" data-i="${i}" data-f="lan" value="${esc(r.lan ?? 1)}" /></td>
+                                    <td>${confBadge(r.confidence)}</td>
+                                    <td><button class="btn btn-danger btn-sm btn-icon" data-del="${i}" aria-label="Xóa dòng">${icon('trash-2')}</button></td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+            `;
+        }
+        renderIcons(body);
+
+        const btnAll = body.querySelector('#btnOcrSelectAll');
+        if (btnAll) btnAll.onclick = () => { state.editedRows.forEach((r) => { r._include = true; }); paint(); };
+        const btnSkip = body.querySelector('#btnOcrSkipDups');
+        if (btnSkip) btnSkip.onclick = () => { state.editedRows.forEach((r) => { r._include = !r._duplicate; }); paint(); };
+        body.querySelectorAll('[data-inc]').forEach((chk) => {
+            chk.onchange = () => {
+                const row = state.editedRows[Number(chk.dataset.inc)];
+                if (row) row._include = chk.checked;
+            };
+        });
+        body.querySelectorAll('input[data-f="ten_mon"]').forEach((inp) => {
+            const idx = Number(inp.dataset.i);
+            attachCourseAutocomplete(inp, (picked) => {
+                const row = state.editedRows[idx];
+                if (!row) return;
+                row.ten_mon = picked.ten_mon;
+                if (picked.ma_hp) row.ma_hp = picked.ma_hp;
+                if (picked.tin_chi) row.tin_chi = picked.tin_chi;
+                inp.value = picked.ten_mon;
+                const codeInp = body.querySelector(`input[data-i="${idx}"][data-f="ma_hp"]`);
+                if (codeInp && picked.ma_hp) codeInp.value = picked.ma_hp;
+                const crInp = body.querySelector(`input[data-i="${idx}"][data-f="tin_chi"]`);
+                if (crInp && picked.tin_chi) crInp.value = picked.tin_chi;
+            });
+        });
+
+        body.querySelectorAll('input[data-f]').forEach((inp) => {
+            const idx = Number(inp.dataset.i);
+            const f = inp.dataset.f;
+            inp.oninput = () => {
+                const row = state.editedRows[idx];
+                if (!row) return;
+                if (f === 'tiet' || f === 'tuan') {
+                    row[f] = inp.value.split(',').map((x) => parseInt(x.trim(), 10)).filter((n) => !Number.isNaN(n));
+                } else if (f === 'thu' || f === 'tin_chi' || f === 'lan') {
+                    row[f] = inp.value === '' ? null : Number(inp.value);
+                } else if (f === 'diem_10') {
+                    row[f] = inp.value === '' ? null : Number(inp.value);
+                } else {
+                    row[f] = inp.value;
+                }
+            };
+        });
+        body.querySelectorAll('[data-del]').forEach((btn) => {
+            btn.onclick = () => {
+                state.editedRows.splice(Number(btn.dataset.del), 1);
+                paint();
+            };
+        });
+    }
+
+    paint();
+}

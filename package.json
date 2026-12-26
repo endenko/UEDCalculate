@@ -1,0 +1,26 @@
+{
+  "name": "ued-calculate",
+  "version": "1.0.0",
+  "private": true,
+  "description": "UED Calculate – Trợ lý học tập thông minh cho sinh viên UED (PWA + Capacitor Android/iOS scaffold)",
+  "scripts": {
+    "cap:sync": "npx cap sync",
+    "cap:add:android": "npx cap add android",
+    "cap:add:ios": "npx cap add ios",
+    "cap:open:android": "npx cap open android",
+    "cap:open:ios": "npx cap open ios",
+    "cap:copy": "npx cap copy"
+  },
+  "dependencies": {
+    "@capacitor/core": "^6.1.0",
+    "@capacitor/status-bar": "^6.0.1",
+    "@capacitor/splash-screen": "^6.0.2",
+    "@capacitor/local-notifications": "^6.0.2",
+    "@capacitor/camera": "^6.0.2"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.1.0",
+    "@capacitor/android": "^6.1.0",
+    "@capacitor/ios": "^6.1.0"
+  }
+}

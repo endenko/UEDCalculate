@@ -3,17 +3,26 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+.pytest_cache/
 
-# Runtime data
+# IDE / Agent caches
+.serena/
+graphify-out/cache/
+
+# Runtime data & generated test fixtures
 grade.db
 uploads/*
-!uploads/*.png
-!uploads/*.jpg
-!uploads/*.jpeg
+tests/fixtures/phone/
 
-# Env
+# Env & deploy
 .env
+.vercel
 
 # OS
 Thumbs.db
 .DS_Store
+
+# Capacitor / Mobile native outputs
+node_modules/
+android/
+ios/

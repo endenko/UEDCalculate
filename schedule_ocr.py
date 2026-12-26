@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Parse a UED lịch thi or thời khoá biểu screenshot from OCR word boxes.
+"""Parse UED lịch thi or thời khoá biểu screenshots from OCR word boxes.
 
-Words are {text, x, y} with x/y at the box centre. An "x" is placed in a
+Words are {text, x, y, conf?} with x/y at the box centre. An "x" is placed in a
 tiết or tuần column by its x coordinate, not by assuming every week is filled.
+Also supports compact mobile text formats like "Tiết: 1-3" / "Tuần: 1-5, 7, 9-12".
 """
 from __future__ import annotations
 
@@ -10,9 +11,7 @@ import re
 
 from utils import normalize
 
-# Giờ tiết mặc định, sửa được trước khi lưu. Không thấy bảng giờ chính thức
-# của UED trên ued.udn.vn khi đối chiếu, nên đây là khung 50 phút thường gặp
-# ở Đại học Đà Nẵng (nghỉ 5 phút, ra chơi giữa tiết 3–4 và 8–9).
+# Giờ tiết mặc định (khung 50 phút phổ biến tại UED / Đại học Đà Nẵng, sửa được trước khi lưu).
 PERIODS = {
     1: ("07:00", "07:50"),
     2: ("07:55", "08:45"),
@@ -33,9 +32,16 @@ PERIODS = {
 
 _DAY = {
     "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7,
+    "t2": 2, "t3": 3, "t4": 4, "t5": 5, "t6": 6, "t7": 7,
     "thu 2": 2, "thu 3": 3, "thu 4": 4, "thu 5": 5, "thu 6": 6, "thu 7": 7,
+    "thu hai": 2, "thu ba": 3, "thu tu": 4, "thu nam": 5, "thu sau": 6, "thu bay": 7,
     "cn": 8, "chu nhat": 8,
 }
+
+_ROOM_RE = re.compile(
+    r"\b(?:[A-Z]{1,3}\d{0,2}-\d{2,4}[A-Z]?|P\.?\s*\d{3}[A-Z]?|SAN\s*[A-Z0-9]+|HOI\s*TRUONG\s*[A-Z0-9]*|ONLINE|LAB\s*\d+)\b",
+    re.IGNORECASE,
+)
 
 
 def period_span(numbers):
@@ -58,20 +64,61 @@ def period_span(numbers):
     return runs
 
 
+def _parse_int_ranges(text: str, min_val: int = 1, max_val: int = 30) -> list[int]:
+    """Parse expressions like '1-4, 6, 8-10' or '1..5' into sorted unique ints."""
+    out = set()
+    cleaned = str(text or "").replace("–", "-").replace("—", "-").replace("..", "-")
+    for m in re.finditer(r"(\d{1,2})\s*(?:-\s*(\d{1,2}))?", cleaned):
+        a = int(m.group(1))
+        b = int(m.group(2)) if m.group(2) else a
+        if a > b:
+            a, b = b, a
+        for n in range(max(min_val, a), min(max_val, b) + 1):
+            out.add(n)
+    return sorted(out)
+
+
 def _explode(words):
-    """Split an OCR blob like '1 2 3' or 'x x' into one word per mark."""
+    """Split an OCR blob like '1 2 3', 'x x', or 'TC-207 x x x' into one word per token.
+    Uses actual bounding-box width (word['w']) when provided for pixel-exact columns."""
     out = []
     for word in words:
         text = _text(word)
+        conf = word.get("conf")
         parts = text.split()
-        if len(parts) > 1 and all(re.fullmatch(r"\d{1,2}|[xX×]", part) for part in parts):
-            width = max(24, 14 * len(text))
-            step = width / len(parts)
-            start = word["x"] - width / 2 + step / 2
-            for index, part in enumerate(parts):
-                out.append({"text": part, "x": start + index * step, "y": word["y"]})
+        is_pure_marks = len(parts) > 1 and all(re.fullmatch(r"\d{1,2}|[xX×]", part) for part in parts)
+        has_trailing_marks = len(parts) > 1 and any(re.fullmatch(r"[xX×]", p) for p in parts[1:]) and all(
+            re.fullmatch(r"[xX×]", p) for p in parts[1:] if p == parts[-1]
+        ) and re.fullmatch(r"[xX×]", parts[-1])
+        if is_pure_marks or (has_trailing_marks and word.get("w")):
+            real_w = word.get("w")
+            width = float(real_w) if real_w and float(real_w) > 0 else max(24, 14 * len(text))
+            if real_w and float(real_w) > 0:
+                left_edge = float(word["x"]) - width / 2.0
+                n_chars = len(text)
+                for m in re.finditer(r"\S+", text):
+                    tok = m.group(0)
+                    mid = (m.start() + m.end()) / 2.0
+                    cx = left_edge + (mid / max(1, n_chars)) * width
+                    item = {"text": tok, "x": cx, "y": word["y"]}
+                    if conf is not None:
+                        item["conf"] = conf
+                    out.append(item)
+            else:
+                step = width / len(parts)
+                start = word["x"] - width / 2 + step / 2
+                for index, part in enumerate(parts):
+                    item = {"text": part, "x": start + index * step, "y": word["y"]}
+                    if conf is not None:
+                        item["conf"] = conf
+                    out.append(item)
         else:
-            out.append({"text": text, "x": word["x"], "y": word["y"]})
+            item = {"text": text, "x": word["x"], "y": word["y"]}
+            if conf is not None:
+                item["conf"] = conf
+            if word.get("w") is not None:
+                item["w"] = word["w"]
+            out.append(item)
     return out
 
 
@@ -89,6 +136,21 @@ def _rows(words, tol=16):
     return rows
 
 
+def _row_conf(row) -> int:
+    vals = []
+    for w in row:
+        c = w.get("conf")
+        if c is not None:
+            try:
+                f = float(c)
+                vals.append(f * 100 if f <= 1.0 else f)
+            except (TypeError, ValueError):
+                pass
+    if not vals:
+        return 72  # conservative neutral score when OCR engine omits conf
+    return int(round(max(0, min(100, sum(vals) / len(vals)))))
+
+
 def _blob(words):
     return normalize(" ".join(w.get("text") or w.get("t") or "" for w in words))
 
@@ -98,8 +160,12 @@ def _text(word):
 
 
 def _code(text):
-    digits = re.sub(r"\D", "", str(text or ""))
-    return digits if re.fullmatch(r"\d{8}", digits) else ""
+    raw = str(text or "")
+    digits = re.sub(r"\D", "", raw)
+    if re.fullmatch(r"\d{8}", digits):
+        return digits
+    m = re.search(r"\b(\d{8})\b", raw)
+    return m.group(1) if m else ""
 
 
 def _day(text):
@@ -114,17 +180,39 @@ def _day(text):
     return None
 
 
+def _iso_date(ddmmyyyy: str) -> str:
+    m = re.fullmatch(r"(\d{2})-(\d{2})-(\d{4})", str(ddmmyyyy or "").strip())
+    if not m:
+        return ""
+    return f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
+
+
+def _room(text: str) -> str:
+    raw = str(text or "").strip()
+    folded = normalize(raw)
+    if re.search(r"\bsan\s+[a-z0-9]\b", folded):
+        return raw
+    if "hoi truong" in folded or folded == "online":
+        return raw
+    m = _ROOM_RE.search(raw)
+    if m:
+        return m.group(0).strip()
+    if re.search(r"[A-Z]\d-\d{2,3}", raw) or re.search(r"\b[A-Z]\d-", raw):
+        return raw
+    return ""
+
+
 def _header_kind(text):
     key = normalize(text)
     if key in {"stt", "tt"}:
         return "stt"
     if "ma hoc" in key or key in {"ma hp", "ma"}:
         return "ma"
-    if "ten hoc" in key or key == "ten":
+    if "ten hoc" in key or "ten mon" in key or key == "ten":
         return "ten"
     if "hinh thuc" in key:
         return "hinh_thuc"
-    if key in {"gio", "giờ"} or key == "gio":
+    if key == "gio" or key.startswith("gio thi"):
         return "gio"
     if "ngay" in key:
         return "ngay"
@@ -134,13 +222,15 @@ def _header_kind(text):
         return "nhom"
     if "nhom thi" in key:
         return "nhom_thi"
+    if "so bao danh" in key or key in {"sbd", "ma dk"}:
+        return "sbd"
     if "phong" in key:
         return "phong"
     if "si so" in key:
         return "si_so"
     if "can bo" in key or "giang vien" in key:
         return "giang_vien"
-    if key in {"thu", "thu "}:
+    if key in {"thu"}:
         return "thu"
     return ""
 
@@ -163,19 +253,30 @@ def _nearest(headers, x):
 def _term_from_blob(blob):
     nam = ""
     ky = ""
-    year = re.search(r"nam hoc\s+(\d{4})\s+(\d{4})", blob)
+    year = re.search(r"nam hoc\D*(\d{4})\s*[-–]?\s*(\d{4})", blob)
     if year:
-        nam = f"{year.group(1)}-{year.group(2)}"
-    term = re.search(r"hoc k[yi]\s+(\d)", blob)
+        y1, y2 = int(year.group(1)), int(year.group(2))
+        if y2 == y1 + 1:
+            nam = f"{y1}-{y2}"
+    term = re.search(r"hoc k[yi]\s*(he|\d)", blob)
     if term:
         ky = term.group(1)
     return nam, ky
+
+
+def _detect_exam_type(blob: str) -> str:
+    if "giua ky" in blob or "giua hoc ky" in blob:
+        return "Giữa kỳ"
+    if "cuoi ky" in blob or "ket thuc" in blob:
+        return "Cuối kỳ"
+    return "Cuối kỳ"
 
 
 def parse_exam(words) -> dict:
     rows = _rows(words)
     blob = _blob(words)
     nam, ky = _term_from_blob(blob)
+    default_type = _detect_exam_type(blob)
     header_i = None
     headers = []
     for index, row in enumerate(rows):
@@ -188,58 +289,127 @@ def parse_exam(words) -> dict:
             header_i = index
             headers = kinds
             break
+
     parsed = []
-    if header_i is None:
-        return {"rows": [], "nam_hoc": nam, "hoc_ky": ky}
-    for row in rows[header_i + 1:]:
+    warnings = []
+    candidate_rows = rows[header_i + 1:] if header_i is not None else rows
+    if header_i is None and candidate_rows:
+        warnings.append("Không thấy dòng tiêu đề đầy đủ của bảng lịch thi; đang thử nhận diện theo cấu trúc ngày/giờ/phòng.")
+
+    for row in candidate_rows:
         cells = {}
-        for word in row:
-            kind = _nearest(headers, word["x"])
-            if re.search(r"[A-Z]\d-\d{2,3}", _text(word)):
-                kind = "phong"
-            if not kind:
-                continue
-            cells.setdefault(kind, []).append(_text(word))
         joined = " ".join(_text(w) for w in row)
+        if header_i is not None:
+            for word in row:
+                kind = _nearest(headers, word["x"])
+                if _room(_text(word)) and not kind == "ten":
+                    if re.search(r"[A-Z]\d-\d{2,3}", _text(word)):
+                        kind = "phong"
+                if not kind:
+                    continue
+                cells.setdefault(kind, []).append(_text(word))
+
         code = ""
         for part in cells.get("ma", []) + [joined]:
             code = _code(part)
             if code:
                 break
-        if not code and not cells.get("ten"):
-            continue
+
         gio = ""
-        for part in cells.get("gio", []):
-            found = re.search(r"(\d{1,2})[:h](\d{2})", part)
+        for part in cells.get("gio", []) + ([joined] if header_i is None else []):
+            found = re.search(r"(\d{1,2})\s*[:h]\s*(\d{2})", part, re.IGNORECASE)
             if found:
-                gio = f"{int(found.group(1)):02d}:{found.group(2)}"
+                hh, mm = int(found.group(1)), int(found.group(2))
+                if 0 <= hh <= 23 and 0 <= mm <= 59:
+                    gio = f"{hh:02d}:{mm:02d}"
+                    break
+
         ngay = ""
         for part in cells.get("ngay", []) + [joined]:
             found = re.search(r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", part)
             if found:
-                ngay = f"{int(found.group(1)):02d}-{int(found.group(2)):02d}-{found.group(3)}"
-                break
+                d, m, y = int(found.group(1)), int(found.group(2)), int(found.group(3))
+                if 1 <= d <= 31 and 1 <= m <= 12:
+                    ngay = f"{d:02d}-{m:02d}-{y}"
+                    break
+
+        # Skip non-exam rows when falling back without table header
+        if header_i is None and not (ngay and (code or gio)):
+            continue
+        if not code and not cells.get("ten") and not ngay:
+            continue
+
         buoi = ""
-        for part in cells.get("buoi", []):
+        for part in cells.get("buoi", []) + ([joined] if header_i is None else []):
             key = normalize(part)
             if "sang" in key:
                 buoi = "Sáng"
+                break
             elif "chieu" in key:
                 buoi = "Chiều"
+                break
             elif "toi" in key:
                 buoi = "Tối"
+                break
+
+        phong = " ".join(cells.get("phong", [])).strip()
+        if not phong:
+            rm = _room(joined)
+            if rm:
+                phong = rm
+
+        sbd = " ".join(cells.get("sbd", [])).strip()
+        if not sbd:
+            sbd_m = re.search(r"\bSBD[:\s]*([A-Z0-9-]+)", joined, re.IGNORECASE)
+            if sbd_m:
+                sbd = sbd_m.group(1)
+
+        ten = " ".join(cells.get("ten", [])).strip()
+        if not ten and header_i is None:
+            # Strip date/time/code/room from joined line to get subject guess
+            temp = re.sub(r"\b\d{8}\b", " ", joined)
+            temp = re.sub(r"\d{1,2}[-/.]\d{1,2}[-/.]\d{4}", " ", temp)
+            temp = re.sub(r"\d{1,2}[:h]\d{2}", " ", temp, flags=re.IGNORECASE)
+            if phong:
+                temp = temp.replace(phong, " ")
+            ten = re.sub(r"\s+", " ", temp).strip(" |-")
+
+        row_conf = _row_conf(row)
+        missing = []
+        if not ngay:
+            missing.append("ngày thi")
+        if not gio:
+            missing.append("giờ thi")
+        if not phong:
+            missing.append("phòng thi")
+        completeness = 1.0 - 0.15 * len(missing)
+        confidence = int(round(max(10, min(99, row_conf * completeness))))
+
         parsed.append({
             "ma_hp": code,
-            "ten_mon": " ".join(cells.get("ten", [])).strip(),
+            "ten_mon": ten,
             "hinh_thuc": " ".join(cells.get("hinh_thuc", [])).strip(),
+            "ky_thi": default_type,
             "gio": gio,
             "ngay": ngay,
+            "iso_date": _iso_date(ngay),
             "buoi": buoi,
             "nhom": " ".join(cells.get("nhom", [])).strip(),
             "nhom_thi": " ".join(cells.get("nhom_thi", [])).strip(),
-            "phong": " ".join(cells.get("phong", [])).strip(),
+            "sbd": sbd,
+            "phong": phong,
+            "confidence": confidence,
+            "validation_status": "needs_review" if missing else "ok",
+            "missing_fields": missing,
         })
-    return {"rows": parsed, "nam_hoc": nam, "hoc_ky": ky}
+
+    return {
+        "rows": parsed,
+        "nam_hoc": nam,
+        "hoc_ky": ky,
+        "ky_thi": default_type,
+        "warnings": warnings,
+    }
 
 
 def _number_line(rows):
@@ -260,6 +430,15 @@ def _split_grids(nums):
     ordered = sorted(nums, key=lambda item: item[1])
     if len(ordered) < 5:
         return ordered, []
+    # Prefer a number-sequence reset (e.g. periods 1..10 followed by weeks 1..15)
+    # picking the reset boundary with the widest horizontal gap.
+    resets = []
+    for idx, (left, right) in enumerate(zip(ordered, ordered[1:])):
+        if right[0] < left[0] and right[0] <= 2:
+            resets.append((right[1] - left[1], idx, left, right))
+    if resets:
+        _gap, idx, _l, _r = max(resets, key=lambda item: item[0])
+        return ordered[: idx + 1], ordered[idx + 1 :]
     gaps = []
     for left, right in zip(ordered, ordered[1:]):
         gaps.append((right[1] - left[1], left, right))
@@ -279,8 +458,9 @@ def _marks(row, headers):
     limit = (pitch[len(pitch) // 2] * 1.05) if pitch else 18
     found = []
     for word in row:
-        token = normalize(_text(word))
-        if token not in {"x", "×", "v"}:
+        raw_tok = _text(word)
+        token = normalize(raw_tok)
+        if raw_tok not in {"x", "X", "×", "v", "V"} and token not in {"x", "v"}:
             continue
         number, hx, _y = min(headers, key=lambda item: abs(item[1] - word["x"]))
         if abs(hx - word["x"]) <= limit:
@@ -295,15 +475,31 @@ def _week_start(blob):
     return f"{match.group(3)}-{int(match.group(2)):02d}-{int(match.group(1)):02d}"
 
 
+def _extract_inline_periods_and_weeks(joined: str):
+    from utils import no_accent_vietnamese
+    folded = no_accent_vietnamese(str(joined or "")).lower()
+    periods = []
+    weeks = []
+    p_m = re.search(r"tiet\s*[:.]?\s*([\d\s,\-–—.]+)", folded)
+    if p_m:
+        periods = _parse_int_ranges(p_m.group(1), 1, 15)
+    w_m = re.search(r"tuan\s*[:.]?\s*([\d\s,\-–—.]+)", folded)
+    if w_m:
+        weeks = _parse_int_ranges(w_m.group(1), 1, 25)
+    return periods, weeks
+
+
 def parse_timetable(words) -> dict:
     rows = _rows(words)
     blob = _blob(words)
+    nam, ky = _term_from_blob(blob)
     nums = _number_line(rows)
     periods, weeks = _split_grids(nums)
     if periods and max(n for n, _x, _y in periods) > 16 and not weeks:
         # A single 1..19 run is the week grid; tiết headers were missed.
         weeks, periods = periods, []
     parsed = []
+    warnings = []
     for row in rows:
         day = None
         code = ""
@@ -313,6 +509,14 @@ def parse_timetable(words) -> dict:
         group = ""
         size = ""
         buoi = ""
+        loai_hp = ""
+        joined = " ".join(_text(w) for w in row)
+        folded_row = normalize(joined)
+        if "thuc hanh" in folded_row or re.search(r"\bth\b", folded_row):
+            loai_hp = "Thực hành"
+        elif "ly thuyet" in folded_row or re.search(r"\blt\b", folded_row):
+            loai_hp = "Lý thuyết"
+
         for word in row:
             text = _text(word)
             if day is None:
@@ -328,8 +532,7 @@ def parse_timetable(words) -> dict:
                 buoi = "Tối"
         if day is None and not code:
             continue
-        # Text that is not a mark, not a pure tiết/tuần index, stays as fields
-        # by rough x: code left, name middle, room/lecturer between name and grids.
+
         grid_x = min((item[1] for item in periods), default=10**9)
         for word in row:
             text = _text(word)
@@ -344,16 +547,41 @@ def parse_timetable(words) -> dict:
             if re.fullmatch(r"\d{2}-\d{3,4}", text):
                 group = text
                 continue
-            if re.search(r"[A-Z]\d-\d{2,3}", text) or re.search(r"\b[A-Z]\d-", text):
-                room = text
-                continue
+            if not room:
+                rm = _room(text)
+                if rm:
+                    room = rm
+                    continue
             if len(text) > 2:
                 name_parts.append(text)
+
         period_marks = _marks(row, periods)
         week_marks = _marks(row, weeks)
+        if not period_marks or not week_marks:
+            inline_p, inline_w = _extract_inline_periods_and_weeks(joined)
+            if not period_marks and inline_p:
+                period_marks = inline_p
+            if not week_marks and inline_w:
+                week_marks = inline_w
+
         if not period_marks and not code:
             continue
         name = " ".join(name_parts).strip(" |-")
+        # Remove trailing "Tiết ..." or "Tuần ..." noise from inline mobile parses
+        name = re.sub(r"\b(ti[eêế]t|tu[aầ]n)\s*[:.]?\s*[\d,\-\s–]+", "", name, flags=re.IGNORECASE).strip(" |-")
+        row_conf = _row_conf(row)
+        missing = []
+        if not day:
+            missing.append("thứ")
+        if not period_marks:
+            missing.append("tiết học")
+        if not week_marks:
+            missing.append("tuần học")
+        if not room:
+            missing.append("phòng học")
+        completeness = 1.0 - 0.12 * len(missing)
+        confidence = int(round(max(10, min(99, row_conf * completeness))))
+
         for start, end, group_periods in period_span(period_marks) or [("", "", [])]:
             parsed.append({
                 "thu": day,
@@ -362,14 +590,29 @@ def parse_timetable(words) -> dict:
                 "si_so": size,
                 "ten_mon": name,
                 "buoi": buoi,
+                "loai_hp": loai_hp,
                 "tiet": group_periods,
                 "start": start,
                 "end": end,
                 "giang_vien": lecturer,
                 "phong": room,
                 "tuan": week_marks,
+                "confidence": confidence,
+                "validation_status": "needs_review" if missing else "ok",
+                "missing_fields": missing,
             })
-    return {"rows": [row for row in parsed if row["ma_hp"] or row["ten_mon"]], "week_start": _week_start(blob), "periods": PERIODS}
+
+    if not parsed:
+        warnings.append("Không tách được hàng thời khóa biểu nào từ ảnh. Hãy cắt sát bảng và đảm bảo ảnh rõ nét.")
+
+    return {
+        "rows": [row for row in parsed if row["ma_hp"] or row["ten_mon"]],
+        "week_start": _week_start(blob),
+        "nam_hoc": nam,
+        "hoc_ky": ky,
+        "periods": PERIODS,
+        "warnings": warnings,
+    }
 
 
 def attach_catalog(rows):
@@ -384,17 +627,28 @@ def attach_catalog(rows):
         if hit:
             item["ma_hp"] = code
             item["ten_mon"] = hit["ten_mon"]
+            if hit.get("tin_chi") and not item.get("tin_chi"):
+                item["tin_chi"] = hit["tin_chi"]
             item["match"] = "ma_hp"
+            item["validation_status"] = "matched_code" if not item.get("missing_fields") else "needs_review"
+            item["confidence"] = min(99, max(item.get("confidence", 75), 85))
         elif name:
             found = db.search_subjects(name, limit=1)
             if found:
                 item["ten_mon"] = found[0]["ten_mon"]
                 if found[0].get("ma_hp") and not item.get("ma_hp"):
                     item["ma_hp"] = found[0]["ma_hp"]
+                if found[0].get("tin_chi") and not item.get("tin_chi"):
+                    item["tin_chi"] = found[0]["tin_chi"]
                 item["match"] = "ten"
+                item["validation_status"] = "matched_name" if not item.get("missing_fields") else "needs_review"
             else:
                 item["match"] = ""
+                item["validation_status"] = "unverified"
+                item["confidence"] = min(item.get("confidence", 60), 62)
         else:
             item["match"] = ""
+            item["validation_status"] = "unverified"
+            item["confidence"] = min(item.get("confidence", 50), 50)
         fixed.append(item)
     return fixed

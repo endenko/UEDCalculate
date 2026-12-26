@@ -1,0 +1,219 @@
+/**
+ * UED Calculate Shared UI Helpers: escaping, icons, toast, modal/bottom-sheet, autocomplete, notifications.
+ */
+export function esc(val) {
+    return String(val ?? '').replace(/[&<>"']/g, (c) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[c]));
+}
+
+export function icon(name, cls = '') {
+    return `<i data-lucide="${esc(name)}" class="${esc(cls)}"></i>`;
+}
+
+export function renderIcons(root = document) {
+    if (window.lucide && typeof window.lucide.createIcons === 'function') {
+        window.lucide.createIcons({ nodes: root === document ? undefined : [root] });
+    }
+}
+
+export function toast(message, type = 'info', duration = 3200) {
+    let stack = document.getElementById('toastStack');
+    if (!stack) {
+        stack = document.createElement('div');
+        stack.id = 'toastStack';
+        stack.className = 'toast-stack';
+        document.body.appendChild(stack);
+    }
+    const el = document.createElement('div');
+    el.className = `toast ${type}`;
+    el.textContent = message;
+    stack.appendChild(el);
+    setTimeout(() => {
+        el.style.opacity = '0';
+        el.style.transition = 'opacity 0.22s';
+        setTimeout(() => el.remove(), 250);
+    }, duration);
+}
+
+export function openModal({ title, html, wide = false, onMount = null }) {
+    closeModal();
+    const backdrop = document.createElement('div');
+    backdrop.id = 'activeModal';
+    backdrop.className = 'modal-backdrop';
+    backdrop.innerHTML = `
+        <div class="modal-sheet ${wide ? 'wide' : ''}" role="dialog" aria-modal="true">
+            <div class="modal-header">
+                <h3>${esc(title)}</h3>
+                <button class="btn btn-outline btn-icon" data-modal-close aria-label="Đóng">${icon('x')}</button>
+            </div>
+            <div class="modal-body">${html}</div>
+        </div>
+    `;
+    backdrop.addEventListener('click', (e) => {
+        if (e.target === backdrop || e.target.closest('[data-modal-close]')) closeModal();
+    });
+    document.body.appendChild(backdrop);
+    renderIcons(backdrop);
+    if (typeof onMount === 'function') onMount(backdrop);
+    return backdrop;
+}
+
+export function closeModal() {
+    const existing = document.getElementById('activeModal');
+    if (existing) existing.remove();
+}
+
+export function confirmDialog(title, message, confirmText = 'Xác nhận', danger = false) {
+    return new Promise((resolve) => {
+        const modal = openModal({
+            title,
+            html: `
+                <p style="margin:0 0 18px;color:var(--text-2);">${esc(message)}</p>
+                <div class="row" style="justify-content:flex-end;">
+                    <button class="btn btn-outline" data-cancel>Hủy</button>
+                    <button class="btn ${danger ? 'btn-danger' : 'btn-primary'}" data-ok>${esc(confirmText)}</button>
+                </div>
+            `,
+            onMount: (root) => {
+                root.querySelector('[data-cancel]').onclick = () => { closeModal(); resolve(false); };
+                root.querySelector('[data-ok]').onclick = () => { closeModal(); resolve(true); };
+            },
+        });
+        modal.addEventListener('click', (e) => {
+            if (e.target === modal) resolve(false);
+        });
+    });
+}
+
+/**
+ * Attach live UED course autocomplete (/api/academic/courses?q=...) to a text input.
+ */
+export function attachCourseAutocomplete(inputEl, onPick) {
+    if (!inputEl || inputEl.dataset.acBound) return;
+    inputEl.dataset.acBound = '1';
+    const wrap = inputEl.parentElement;
+    if (wrap && !wrap.classList.contains('ac-wrap')) wrap.classList.add('ac-wrap');
+    let timer = null;
+    let listEl = null;
+
+    const removeList = () => { if (listEl) { listEl.remove(); listEl = null; } };
+
+    inputEl.addEventListener('input', () => {
+        clearTimeout(timer);
+        const q = inputEl.value.trim();
+        if (q.length < 2) { removeList(); return; }
+        timer = setTimeout(async () => {
+            try {
+                const res = await fetch(`/api/lookup?q=${encodeURIComponent(q)}&limit=8`);
+                if (!res.ok) return;
+                const items = await res.json();
+                removeList();
+                if (!Array.isArray(items) || !items.length) return;
+                listEl = document.createElement('div');
+                listEl.className = 'ac-list';
+                listEl.innerHTML = items.map((it, i) => `
+                    <div class="ac-item" data-i="${i}">
+                        <div class="fw-700">${esc(it.ten_mon)}</div>
+                        <div class="xs muted">${esc(it.ma_hp || '—')} · ${esc(it.tin_chi ?? 3)} TC · ${esc(it.khoa || '')}</div>
+                    </div>
+                `).join('');
+                listEl.querySelectorAll('.ac-item').forEach((node) => {
+                    node.addEventListener('mousedown', (ev) => {
+                        ev.preventDefault();
+                        const chosen = items[Number(node.dataset.i)];
+                        if (onPick) onPick(chosen);
+                        removeList();
+                    });
+                });
+                wrap.appendChild(listEl);
+            } catch (_e) { /* offline */ }
+        }, 180);
+    });
+    inputEl.addEventListener('blur', () => setTimeout(removeList, 160));
+}
+
+export function formatCountdown(targetDateStr, targetTimeStr = '00:00') {
+    if (!targetDateStr) return { label: '—', days: null, hours: null, urgency: 'muted', past: false, sub: '' };
+    const dt = new Date(`${targetDateStr}T${targetTimeStr || '00:00'}:00`);
+    if (Number.isNaN(dt.getTime())) return { label: '—', days: null, hours: null, urgency: 'muted', past: false, sub: '' };
+    const diffMs = dt.getTime() - Date.now();
+    if (diffMs <= 0) return { label: 'ĐÃ QUA', days: 0, hours: 0, urgency: 'green', past: true, sub: 'Đã diễn ra' };
+    const totalHours = Math.floor(diffMs / 3600000);
+    const days = Math.floor(totalHours / 24);
+    const hours = totalHours % 24;
+    if (totalHours < 24) {
+        return { label: `${Math.max(1, totalHours)}`, unit: 'GIỜ', days: 0, hours: totalHours, urgency: 'red', past: false, sub: `Còn ${totalHours} giờ` };
+    }
+    if (days <= 3) {
+        return { label: `${days}`, unit: 'NGÀY', days, hours, urgency: 'orange', past: false, sub: `Còn ${days} ngày ${hours} giờ` };
+    }
+    if (days <= 7) {
+        return { label: `${days}`, unit: 'NGÀY', days, hours, urgency: 'blue', past: false, sub: `Còn ${days} ngày ${hours} giờ` };
+    }
+    return { label: `${days}`, unit: 'NGÀY', days, hours, urgency: 'muted', past: false, sub: `Còn ${days} ngày` };
+}
+
+export function semesterShortLabel(sem) {
+    if (!sem) return 'Chưa chọn kỳ';
+    const typeLabel = sem.semesterType === 'he' ? 'HK Hè' : sem.semesterType === 'phu' ? 'HK Phụ' : `HK ${sem.semesterType}`;
+    const shortYear = String(sem.academicYear || '').replace(/20(\d{2})-20(\d{2})/, '$1–$2');
+    return `${typeLabel} ${shortYear}`;
+}
+
+export function semesterFullLabel(sem) {
+    if (!sem) return 'Chưa chọn học kỳ';
+    const typeLabel = sem.semesterType === 'he' ? 'Học kỳ hè' : sem.semesterType === 'phu' ? 'Học kỳ phụ' : `Học kỳ ${sem.semesterType}`;
+    return `${typeLabel} · ${sem.academicYear || ''}`;
+}
+
+export function syncServiceWorkerReminders(exams = [], reminders = [], settings = null) {
+    if (!navigator.serviceWorker || !navigator.serviceWorker.controller) return;
+    if (settings && settings.notificationPreferences && !settings.notificationPreferences.enabled) return;
+    const leadMsMap = {
+        '7d': 7 * 86400000,
+        '3d': 3 * 86400000,
+        '1d': 86400000,
+        '3h': 3 * 3600000,
+        '1h': 3600000,
+        '30m': 30 * 60000,
+    };
+    const items = [];
+    for (const ex of exams) {
+        if (ex.status === 'completed' || !ex.examDate) continue;
+        const at = new Date(`${ex.examDate}T${ex.startTime || '07:30'}:00`).getTime();
+        if (Number.isNaN(at) || at < Date.now()) continue;
+        const leads = Array.isArray(ex.reminderLeads) ? ex.reminderLeads : ['1d', '3h'];
+        leads.forEach((l) => {
+            if (leadMsMap[l]) {
+                items.push({
+                    id: ex.examId,
+                    title: `Sắp thi: ${ex.courseName}`,
+                    body: `${ex.examDate} ${ex.startTime || ''} · Phòng ${ex.classroom || '—'}`,
+                    at,
+                    lead: leadMsMap[l],
+                    url: '/#exams',
+                });
+            }
+        });
+    }
+    for (const rm of reminders) {
+        if (rm.isCompleted || !rm.dueDate) continue;
+        const at = new Date(rm.dueDate).getTime();
+        if (Number.isNaN(at) || at < Date.now()) continue;
+        const leads = (rm.notificationSettings && rm.notificationSettings.leads) || ['1d', '3h'];
+        leads.forEach((l) => {
+            if (leadMsMap[l]) {
+                items.push({
+                    id: rm.reminderId,
+                    title: `Nhắc hạn: ${rm.title}`,
+                    body: rm.subject || rm.description || '',
+                    at,
+                    lead: leadMsMap[l],
+                    url: '/#reminders',
+                });
+            }
+        });
+    }
+    navigator.serviceWorker.controller.postMessage({ type: 'reminders', items });
+}

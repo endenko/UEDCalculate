@@ -1,0 +1,61 @@
+---
+title: Test Report & Deployment
+date: 2026-12-25
+tags:
+  - testing
+  - deployment
+  - qa
+  - vercel
+---
+
+# Test Report & Deployment
+
+## Automated Backend & OCR Suite (`pytest`)
+
+- **Command**: `OCR_LIGHT=1 .venv/Scripts/python.exe -m pytest -q --ignore=tests/test_queue_gunicorn.py -k "not test_consumer_survives_fork"`
+- **Scope**: 67 upstream tests + 10 API v2/summary tests (`test_api_v2_and_ocr_summary.py`) + 10 OCR QA conditions (`test_ocr_qa_suite.py`) + 2 JS↔Python exact calculation parity tests (`test_calc_parity.py`).
+- **Note**: `test_queue_gunicorn.py` and `test_consumer_survives_fork` are POSIX-only (`os.fork()` / `os.killpg()`) and skipped on Windows hosts.
+- **Result**: **89/89 PASSED** (`37.99s`).
+
+## Browser E2E Verification (Playwright Headless Edge)
+
+### Local & Live Production (`https://uedcalculate.vercel.app`)
+
+| Scenario | Verification | Result |
+|---|---|---|
+| 0. App Shell & PWA | Desktop `1440×900` & live HTTPS, manifest HTTP 200, Service Worker v4 active | PASS |
+| Test 1. OCR Timetable | `thoi-khoa-bieu.png` → extracted `tuan='1,5'` → W1 visible, W2 empty, W5 visible | PASS |
+| Test 2. OCR Exam | `lich-thi.png` → `2026-12-07`, `13:30`, `B3-102` → exam card & countdown | PASS |
+| Test 3a. OCR CPA Summary | `cpa_summary_test.png` → `3.14` / `85 TC` → fabricated **0** fake courses | PASS |
+| Test 3b. OCR Transcript | `portal_hk2_2024.png` → extracted `9` rows → CPA gauge updated | PASS |
+| Test 4. Multi-Semester CPA | 2-sem weighted CPA `3,25` (NOT simple mean `3,50`); overall `2,50`; retake panel & advising card | PASS |
+| Test 5. What-If Simulation | Override `t4_3` `D → A` → `3,50` (`+1,00`); Reset → IndexedDB still `D`; BP/GK/CK & Decimal server verify | PASS |
+| Test 6. Offline Mode | Network disconnected → reload served by SW → IndexedDB records persisted | PASS |
+| Live Calendar Sync Modal | `.ics` download + Webcal subscription URL / QR + Google OAuth status check | PASS |
+| Responsive Mobile | `390×844` viewport screenshots, zero horizontal overflow | PASS |
+| Console / Page Errors | `0` page errors, `0` unexpected console errors | PASS |
+
+## Visual Polish Fixes Applied After Screenshot Review
+
+1. Fixed `.week-bar-strip` flex layout so all 18 week bars render on one single row at `390px` mobile width.
+2. Updated `nearestLetter()` in `static/app/calc-engine.js` to prefer `A` over `A+` (since both equal `4.0`).
+3. Adjusted SVG CPA gauge threshold labels (`2,5` / `3,2` / `3,6`) outward so they never overlap the white thumb marker dot.
+4. Fixed mobile wrapping of the `Thiết lập học kỳ` checklist close button and compact segmented pill tabs.
+
+## Knowledge Graph
+
+- Re-indexed with **Graphify AST**: `82` code files, `1,125` nodes, `3,080` edges, `41` communities (`graphify-out/graph.json`).
+
+## Deployment
+
+- **GitHub Repository**: `https://github.com/endenko/UEDCalculate` (pushed separately without overwriting `endenko/CaculateGradeUED`).
+- **Live Vercel URL**: `https://uedcalculate.vercel.app` (`READY`, Python 3.12 serverless with RapidOCR ONNX).
+- **Live HTTPS Smoke Test Results**:
+  - `GET /health` → `200 OK` (`rapidocr: true`, `queue_worker: true`, `status: "ok"`)
+  - `GET /` → `200 OK` (`UED Calculate` app shell, `5,611` bytes)
+  - `GET /manifest.webmanifest` & `GET /sw.js` → `200 OK`
+  - `GET /api/academic/courses?q=cau+truc+du+lieu&limit=2` → `200 OK` (`31231070 — Cấu trúc dữ liệu và giải thuật`)
+  - `POST /api/academic/grades/calculate` → `200 OK` (`scoped.cpa: 3.25`, `rule: "qd1586"`)
+  - `POST /api/ocr/timetable` (`thoi-khoa-bieu.png`) → `200 OK` (`ma_hp: "31241014"`, `tiet: [1, 2]`, `tuan: [1, 5]`, `week_start: "2026-08-17"`, `confidence: 85`)
+
+Linked notes: [[00-Index]] · [[01-Repository-Audit-and-Feature-Mapping]] · [[02-System-and-Data-Architecture]] · [[03-API-Contracts-and-Risks]]

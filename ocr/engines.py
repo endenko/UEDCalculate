@@ -447,10 +447,26 @@ def rapid_words(image_path):
             r = _get_rapid()(path)
         words = []
         if r is not None and r.boxes is not None:
-            for box, txt in zip(r.boxes, r.txts):
+            scores = getattr(r, 'scores', None)
+            if scores is None or len(scores) != len(r.txts):
+                scores = [None] * len(r.txts)
+            for box, txt, sc in zip(r.boxes, r.txts, scores):
                 pts = np.asarray(box, dtype=np.float64)
                 if txt and txt.strip():
-                    words.append({'text': txt.strip(), 'x': float(pts[:, 0].mean()), 'y': float(pts[:, 1].mean())})
+                    x_min = float(pts[:, 0].min())
+                    x_max = float(pts[:, 0].max())
+                    item = {
+                        'text': txt.strip(),
+                        'x': float(pts[:, 0].mean()),
+                        'y': float(pts[:, 1].mean()),
+                        'w': x_max - x_min,
+                    }
+                    if sc is not None:
+                        try:
+                            item['conf'] = round(float(sc), 4)
+                        except (TypeError, ValueError):
+                            pass
+                    words.append(item)
         return words
     finally:
         if tmp_path and os.path.exists(tmp_path):
@@ -500,22 +516,26 @@ def google_words(image_path):
 # Dispatch helpers used by app.py
 # ===========================================================================
 def computer_words(image_path):
-    """Computer-screenshot mode: Tesseract if installed (original behavior),
-    otherwise the free PaddleOCR-det + VietOCR hybrid."""
+    """Computer-screenshot mode: RapidOCR when light, Tesseract if installed,
+    PaddleOCR-det + VietOCR hybrid if installed, else RapidOCR fallback."""
     if OCR_COMPUTER_ENGINE == 'rapid' or (OCR_COMPUTER_ENGINE == 'auto' and OCR_HANDWRITING_ENGINE == 'rapid'):
         return rapid_words(image_path)
     if OCR_COMPUTER_ENGINE in ('auto', 'tesseract') and _tesseract_is_available():
         return tesseract_words(image_path)
     if _vietocr_is_available():
         return hybrid_words(image_path)
+    if _paddle_is_available():
+        return vietocr_words(image_path)
+    if _rapid_is_available():
+        return rapid_words(image_path)
     return vietocr_words(image_path)
 
 
 def handwriting_words(image_path):
     """Handwritten mode: Vietnamese OCR (PaddleOCR lang='vi' by default).
 
-    Returns (word_list, engine_name). Falls back to Tesseract vie+eng if the
-    Vietnamese engine is not available/installed, so the app never crashes.
+    Returns (word_list, engine_name). Falls back to RapidOCR ONNX or Tesseract
+    so the app never crashes when heavier engines are absent.
     """
     engine = OCR_HANDWRITING_ENGINE
     if engine == 'rapid' and _rapid_is_available():
@@ -540,10 +560,13 @@ def handwriting_words(image_path):
         try:
             return vietocr_words(image_path), 'paddle'
         except Exception as e:
-            print(f"[OCR] PaddleOCR failed ({e}) -> falling back to Tesseract")
+            print(f"[OCR] PaddleOCR failed ({e}) -> falling back")
             engine = 'tesseract'
 
-    # tesseract (or any fallback path)
+    if _tesseract_is_available():
+        return tesseract_words(image_path), 'tesseract'
+    if _rapid_is_available():
+        return rapid_words(image_path), 'rapidocr-onnx'
     return tesseract_words(image_path), 'tesseract'
 
 

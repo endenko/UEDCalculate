@@ -1,4 +1,10 @@
 {
   "framework": "flask",
-  "functions": { "app.py": { "maxDuration": 60, "memory": 2048, "excludeFiles": "{uploads/**,tests/**,tools/**,.venv/**,LocalOCR.py,templates/index_ban_cu.html}" } }
+  "functions": {
+    "app.py": {
+      "maxDuration": 60,
+      "memory": 2048,
+      "excludeFiles": "{uploads/**,tests/**,tools/**,docs/**,graphify-out/**,static/guide/**,.venv/**,LocalOCR.py,deploy/**,scripts/**,package.json,package-lock.json,capacitor.config.json,node_modules/**,android/**,ios/**}"
+    }
+  }
 }

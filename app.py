@@ -33,6 +33,8 @@ import solver
 import advising
 import calendar_feed
 import schedule_ocr
+import ocr_summary
+from api_v2 import api_v2
 from ocr import engines
 from utils import no_accent_vietnamese, normalize
 from flask_limiter import Limiter
@@ -40,9 +42,10 @@ from flask_limiter.errors import RateLimitExceeded
 from flask_limiter.util import get_remote_address
 
 app = Flask(__name__)
+app.register_blueprint(api_v2)
 limiter = Limiter(key_func=get_remote_address, app=app, default_limits=[], storage_uri="memory://")
-# One bucket for both OCR entry points so /api/process_ocr cannot dodge the cap.
-ocr_limit = limiter.shared_limit("5 per minute; 30 per hour", scope="ocr")
+# One bucket for all OCR entry points so none can dodge the cap.
+ocr_limit = limiter.shared_limit(os.environ.get("OCR_RATE_LIMIT", "5 per minute; 30 per hour"), scope="ocr")
 
 # --- CẤU HÌNH (từ biến môi trường, không còn đường dẫn Windows cứng) ---
 UPLOAD_FOLDER = os.environ.get('UPLOAD_FOLDER', '/tmp/uploads' if os.environ.get('VERCEL') else 'uploads')
@@ -774,50 +777,92 @@ def search_subject():
 def _run_ocr_file(path, mode):
     prepared = None
     try:
-        if mode in ("exam", "timetable"):
-            words = engines.computer_words(path)
-            parsed = schedule_ocr.parse_exam(words) if mode == "exam" else schedule_ocr.parse_timetable(words)
+        from ocr.prepare import PhotoPrepareError, looks_like_phone_capture, prepare_exif_image, prepare_phone_image
+        norm_mode = (mode or "computer").strip().lower()
+        if norm_mode == "examination":
+            norm_mode = "exam"
+        elif norm_mode in ("grade-summary", "grade_summary", "components"):
+            norm_mode = "grade_summary"
+        elif norm_mode == "transcript":
+            norm_mode = "computer"
+
+        if norm_mode in ("exam", "timetable"):
+            prepared = prepare_exif_image(path)
+            ocr_path = prepared or path
+            words = engines.computer_words(ocr_path)
+            parsed = schedule_ocr.parse_exam(words) if norm_mode == "exam" else schedule_ocr.parse_timetable(words)
             parsed["rows"] = schedule_ocr.attach_catalog(parsed.get("rows") or [])
             return {
                 "success": True,
-                "mode": mode,
+                "mode": norm_mode,
+                "jobType": "examination" if norm_mode == "exam" else "timetable",
                 "rows": parsed["rows"],
-                "meta": {k: v for k, v in parsed.items() if k != "rows"},
-                "engine": "rapidocr-onnx",
+                "meta": {k: v for k, v in parsed.items() if k not in ("rows", "warnings")},
+                "warnings": parsed.get("warnings") or [],
+                "needs_confirmation": True,
+                "engine": "rapidocr-onnx" if engines.OCR_HANDWRITING_ENGINE == "rapid" or not engines._tesseract_is_available() else "tesseract",
                 "data": [],
             }
-        from ocr.prepare import PhotoPrepareError, looks_like_phone_capture, prepare_exif_image, prepare_phone_image
-        use_phone = mode == 'phone' or (mode == 'computer' and looks_like_phone_capture(path))
+
+        if norm_mode in ("cpa", "grade_summary"):
+            use_phone = looks_like_phone_capture(path)
+            prepared = prepare_phone_image(path) if use_phone else prepare_exif_image(path)
+            ocr_path = prepared or path
+            words = engines.computer_words(ocr_path)
+            lines = reconstruct_lines(words, 'phone' if use_phone else 'computer')
+            parsed = ocr_summary.parse_cpa_summary(words, lines) if norm_mode == "cpa" else ocr_summary.parse_component_scores(words, lines)
+            return {
+                "success": True,
+                "mode": norm_mode,
+                "jobType": norm_mode,
+                "kind": parsed.get("kind"),
+                "fields": parsed.get("fields"),
+                "summary": parsed.get("summary"),
+                "rows": parsed.get("rows") or [],
+                "term": parsed.get("term"),
+                "confidence": parsed.get("confidence", 0),
+                "needs_confirmation": True,
+                "warnings": parsed.get("warnings") or [],
+                "engine": "rapidocr-onnx" if engines.OCR_HANDWRITING_ENGINE == "rapid" or not engines._tesseract_is_available() else "tesseract",
+                "data": [],
+            }
+
+        use_phone = norm_mode == 'phone' or (norm_mode == 'computer' and looks_like_phone_capture(path))
         if use_phone:
             prepared = prepare_phone_image(path)
             ocr_path = prepared
-        elif mode != 'handwriting':
+        elif norm_mode != 'handwriting':
             prepared = prepare_exif_image(path)
             ocr_path = prepared or path
         else:
             ocr_path = path
-        if mode == 'handwriting' and not use_phone:
+        if norm_mode == 'handwriting' and not use_phone:
             word_list, engine = engines.handwriting_words(ocr_path)
-            lines = reconstruct_lines(word_list, mode)
+            lines = reconstruct_lines(word_list, norm_mode)
             extracted_data = parse_handwriting(lines)
         else:
             word_list = engines.computer_words(ocr_path)
             lines = reconstruct_lines(word_list, 'phone' if use_phone else 'computer')
             extracted_data = parse_computer(lines)
-            engine = 'rapidocr-onnx' if engines.OCR_HANDWRITING_ENGINE == 'rapid' else ('tesseract' if engines._tesseract_is_available() else 'paddle-det+vietocr')
+            engine = 'rapidocr-onnx' if (engines.OCR_HANDWRITING_ENGINE == 'rapid' or not engines._tesseract_is_available()) else 'tesseract'
             if use_phone:
                 engine = engine + '+phone'
         term = extract_term(lines)
+        extracted_data = ocr_summary.annotate_transcript_rows(extracted_data, word_list)
         for row in extracted_data:
             row["hoc_ky"] = term["hoc_ky"] if term else None
             row["nam_hoc"] = term["nam_hoc"] if term else None
             row["term_unknown"] = term is None
         return {
             "success": True,
+            "jobType": "transcript",
             "data": extracted_data,
+            "rows": extracted_data,
             "engine": engine,
             "term": term,
             "term_label": term_label(term),
+            "needs_confirmation": True,
+            "warnings": (["Không xác định được học kỳ/năm học trên ảnh; vui lòng chọn học kỳ trước khi lưu."] if term is None else []),
         }
     except PhotoPrepareError as exc:
         return {"success": False, "error": str(exc)}
@@ -882,14 +927,10 @@ def ocr_job_status(job_id):
     return jsonify(info)
 
 
-@app.route('/api/process_ocr', methods=['POST'])
-@ocr_limit
-def process_ocr():
-    """Synchronous OCR. Same queue and rate limit as /api/ocr/jobs."""
+def _dispatch_sync_ocr(mode):
     path, err = _save_upload()
     if err:
         return err
-    mode = request.form.get('mode', 'computer')
     ticket = ocr_queue.queue.submit(path, mode)
     if not ticket.get("accepted", True):
         try:
@@ -903,6 +944,48 @@ def process_ocr():
     if info.get("status") == "error":
         return jsonify(info.get("result") or {"success": False, "error": info.get("error") or "OCR lỗi"})
     return jsonify({"success": False, "error": "OCR quá thời gian chờ hàng đợi"}), 504
+
+
+@app.route('/api/ocr/timetable', methods=['POST'])
+@ocr_limit
+def api_ocr_timetable():
+    return _dispatch_sync_ocr('timetable')
+
+
+@app.route('/api/ocr/examination', methods=['POST'])
+@ocr_limit
+def api_ocr_examination():
+    return _dispatch_sync_ocr('examination')
+
+
+@app.route('/api/ocr/transcript', methods=['POST'])
+@ocr_limit
+def api_ocr_transcript():
+    return _dispatch_sync_ocr(request.form.get('mode', 'transcript'))
+
+
+@app.route('/api/ocr/cpa', methods=['POST'])
+@ocr_limit
+def api_ocr_cpa():
+    return _dispatch_sync_ocr('cpa')
+
+
+@app.route('/api/ocr/grade-summary', methods=['POST'])
+@ocr_limit
+def api_ocr_grade_summary():
+    return _dispatch_sync_ocr('grade_summary')
+
+
+@app.route('/legacy')
+def legacy_home():
+    return render_template('index_ban_cu.html')
+
+
+@app.route('/api/process_ocr', methods=['POST'])
+@ocr_limit
+def process_ocr():
+    """Synchronous OCR. Same queue and rate limit as /api/ocr/jobs."""
+    return _dispatch_sync_ocr(request.form.get('mode', 'computer'))
 
 
 @app.route('/api/scan_detail_score', methods=['POST'])

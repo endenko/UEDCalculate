@@ -1,0 +1,111 @@
+# -*- coding: utf-8 -*-
+"""Exact parity verification between offline JS calc-engine.js and Python regulations.py."""
+from __future__ import annotations
+
+import json
+import subprocess
+import unittest
+
+import regulations
+
+
+def _run_js_calc(courses, options):
+    script = f"""
+import {{ calculateAcademicStats }} from './static/app/calc-engine.js';
+const courses = {json.dumps(courses, ensure_ascii=False)};
+const options = {json.dumps(options, ensure_ascii=False)};
+const out = calculateAcademicStats(courses, options);
+console.log(JSON.stringify({{
+    rule: out.rule,
+    cpa: out.cpa,
+    creditsInGpa: out.creditsInGpa,
+    passedCredits: out.passedCredits,
+    passOnlyCredits: out.passOnlyCredits,
+    debtCredits: out.debtCredits,
+    retakeCreditsSecond: out.retakeCreditsSecond,
+    downgraded: out.downgraded,
+    classification: out.classification,
+    finalGraduationRank: out.finalGraduationRank,
+    semesters: out.semesters.map(s => ({{
+        semesterId: s.semesterId,
+        gpa: s.gpa,
+        cumulativeCpa: s.cumulativeCpa,
+        credits: s.credits,
+    }})),
+}}));
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(proc.stdout.strip())
+
+
+def _to_py_courses(js_courses):
+    out = []
+    for c in js_courses:
+        out.append({
+            "ma_hp": c.get("courseCode") or "",
+            "ten_mon": c.get("courseName") or "",
+            "tin_chi": c.get("credits") or 0,
+            "diem_10": c.get("score10"),
+            "diem_he_4": c.get("letterGrade") or "",
+            "nam_hoc": c.get("academicYear") or "",
+            "hoc_ky": c.get("semesterType") or "1",
+            "lan": c.get("attemptNumber") or 1,
+            "pass_only": bool(c.get("passOnly")),
+        })
+    return out
+
+
+class CalcParityTests(unittest.TestCase):
+    def _assert_parity(self, js_courses, rule, program_credits=130):
+        js_res = _run_js_calc(js_courses, {"rule": rule, "programCredits": program_credits})
+        py_res = regulations.summarize({
+            "courses": _to_py_courses(js_courses),
+            "rule": rule,
+            "program_credits": program_credits,
+        })
+        self.assertEqual(js_res["cpa"], py_res["cumulative"]["gpa"], f"CPA mismatch under {rule}")
+        self.assertEqual(js_res["creditsInGpa"], py_res["cumulative"]["credits_in_gpa"])
+        self.assertEqual(js_res["passOnlyCredits"], py_res["cumulative"]["pass_only_credits"])
+        self.assertEqual(js_res["debtCredits"], py_res["debt_credits"])
+        self.assertEqual(js_res["retakeCreditsSecond"], py_res["retake_credits_second_attempt"])
+        self.assertEqual(js_res["downgraded"], py_res["cumulative"]["downgraded"])
+        self.assertEqual(js_res["classification"], py_res["cumulative"]["hoc_luc"])
+        self.assertEqual(js_res["finalGraduationRank"], py_res["cumulative"]["hang_sau_ha_bac"])
+        self.assertEqual(len(js_res["semesters"]), len(py_res["semesters"]))
+        for js_s, py_s in zip(js_res["semesters"], py_res["semesters"]):
+            self.assertEqual(js_s["gpa"], py_s["gpa"], f"Semester GPA mismatch {js_s['semesterId']}")
+            self.assertEqual(js_s["cumulativeCpa"], py_s["cumulative_gpa"])
+
+    def test_qd1586_retakes_improvement_and_pass_only(self):
+        courses = [
+            {"recordId": "1", "semesterId": "2023-2024__hk1", "academicYear": "2023-2024", "semesterType": "1", "courseName": "Giai tich 1", "credits": 3, "score10": 9.6, "letterGrade": "A+", "attemptNumber": 1},
+            {"recordId": "2", "semesterId": "2023-2024__hk1", "academicYear": "2023-2024", "semesterType": "1", "courseName": "Dai so", "credits": 3, "score10": 3.5, "letterGrade": "F", "attemptNumber": 1},
+            {"recordId": "3", "semesterId": "2023-2024__hk1", "academicYear": "2023-2024", "semesterType": "1", "courseName": "Triet hoc", "credits": 3, "score10": 6.0, "letterGrade": "C", "attemptNumber": 1},
+            {"recordId": "4", "semesterId": "2023-2024__hk1", "academicYear": "2023-2024", "semesterType": "1", "courseName": "GDTC 1", "credits": 2, "score10": 7.0, "letterGrade": "P", "attemptNumber": 1, "passOnly": True},
+            {"recordId": "5", "semesterId": "2023-2024__hk2", "academicYear": "2023-2024", "semesterType": "2", "courseName": "Dai so", "credits": 3, "score10": 7.5, "letterGrade": "B", "attemptNumber": 2},
+            {"recordId": "6", "semesterId": "2023-2024__hk2", "academicYear": "2023-2024", "semesterType": "2", "courseName": "Triet hoc", "credits": 3, "score10": 8.6, "letterGrade": "A", "attemptNumber": 2},
+            {"recordId": "7", "semesterId": "2023-2024__hk2", "academicYear": "2023-2024", "semesterType": "2", "courseName": "Lap trinh C", "credits": 4, "score10": 8.1, "letterGrade": "B+", "attemptNumber": 1},
+            # Lower improvement attempt should keep higher B+
+            {"recordId": "8", "semesterId": "2024-2025__hk1", "academicYear": "2024-2025", "semesterType": "1", "courseName": "Lap trinh C", "credits": 4, "score10": 6.0, "letterGrade": "C", "attemptNumber": 2},
+        ]
+        # Second-attempt credits = 3 + 3 + 4 = 10 > 6.5 (5% of 130) -> downgraded!
+        self._assert_parity(courses, "qd1586", 130)
+
+    def test_qd1473_no_plus_grades_and_best_attempt(self):
+        courses = [
+            {"recordId": "a1", "semesterId": "2020-2021__hk1", "academicYear": "2020-2021", "semesterType": "1", "courseName": "Toan cao cap", "credits": 3, "score10": 8.2, "letterGrade": "", "attemptNumber": 1},
+            {"recordId": "a2", "semesterId": "2020-2021__hk1", "academicYear": "2020-2021", "semesterType": "1", "courseName": "Vat ly", "credits": 4, "score10": 6.6, "letterGrade": "", "attemptNumber": 1},
+            {"recordId": "a3", "semesterId": "2020-2021__hk2", "academicYear": "2020-2021", "semesterType": "2", "courseName": "Vat ly", "credits": 4, "score10": 5.0, "letterGrade": "", "attemptNumber": 2},
+            {"recordId": "a4", "semesterId": "2020-2021__hk2", "academicYear": "2020-2021", "semesterType": "2", "courseName": "GDQP", "credits": 4, "score10": 8.0, "letterGrade": "P", "attemptNumber": 1, "passOnly": True},
+        ]
+        self._assert_parity(courses, "qd1473", 130)
+
+
+if __name__ == "__main__":
+    unittest.main()
