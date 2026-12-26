@@ -1,0 +1,767 @@
+/**
+ * UED Calculate — Study Hub (Tự học & Tiện ích Sinh viên)
+ * 4 local-first student tools backed by IndexedDB v2:
+ *   1. Pomodoro & Nhật ký tự học (study_sessions)
+ *   2. Theo dõi chuyên cần 20% / Cảnh báo cấm thi UED (attendance_logs)
+ *   3. Dự toán học phí tín chỉ UED (Sư phạm NĐ116 vs Cử nhân ngoài SP)
+ *   4. Trợ lý ôn thi thông minh (phát hiện dồn lịch thi + tạo lộ trình ôn 1 chạm)
+ */
+import { deleteItem, getAll, getCurrentSemester, putItem, uid } from '../db.js';
+import { formatVnNumber } from '../calc-engine.js';
+import { confirmDialog, esc, formatCountdown, icon, renderIcons, semesterShortLabel, toast } from '../ui.js';
+
+const PRESETS = [
+    { min: 25, label: '25p Pomodoro' },
+    { min: 50, label: '50p Deep Work' },
+    { min: 15, label: '15p Ôn nhanh' },
+];
+
+// Persistent timer state across route transitions during the session
+const timerState = {
+    presetMin: 25,
+    remainingSec: 25 * 60,
+    running: false,
+    intervalId: null,
+    selectedCourseKey: '',
+    customTopic: '',
+    soundOn: true,
+};
+
+function playGentleBeep() {
+    try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return;
+        const ctx = new Ctx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(523.25, ctx.currentTime);
+        gain.gain.setValueAtTime(0.08, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.6);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.62);
+    } catch (_e) { /* audio blocked */ }
+}
+
+function formatClock(sec) {
+    const s = Math.max(0, Math.floor(sec));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+function todayIso() {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function addDaysIso(isoDate, delta) {
+    const d = new Date(`${isoDate}T00:00:00`);
+    if (Number.isNaN(d.getTime())) return isoDate;
+    d.setDate(d.getDate() + delta);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function formatVnd(n) {
+    return `${Math.round(Number(n) || 0).toLocaleString('vi-VN')} đ`;
+}
+
+function computeStreak(sessions) {
+    const days = new Set(sessions.map((s) => String(s.completedAt || '').slice(0, 10)).filter(Boolean));
+    if (!days.size) return 0;
+    let streak = 0;
+    let cursor = todayIso();
+    if (!days.has(cursor)) cursor = addDaysIso(cursor, -1);
+    while (days.has(cursor)) {
+        streak += 1;
+        cursor = addDaysIso(cursor, -1);
+    }
+    return streak;
+}
+
+export async function renderStudyHub(container, navigate, params = {}) {
+    const [semesters, curSem] = await Promise.all([getAll('semesters'), getCurrentSemester()]);
+    const state = {
+        tab: ['pomodoro', 'attendance', 'tuition', 'exam_prep'].includes(params.tab) ? params.tab : 'pomodoro',
+        semesterId: curSem?.semesterId || semesters[0]?.semesterId || '',
+        tuitionType: 'su_pham', // su_pham | ngoai_sp
+        ratePerCredit: 480000,
+        retakeMultiplier: 1.0,
+        overrideNewCredits: null,
+        overrideRetakeCredits: null,
+        tuitionDueDate: addDaysIso(todayIso(), 14),
+        expandedCourseKey: params.courseCode || '',
+    };
+
+    function clearTicker() {
+        if (timerState.intervalId) {
+            clearInterval(timerState.intervalId);
+            timerState.intervalId = null;
+        }
+        timerState.running = false;
+    }
+
+    async function discoverSemesterCourses(semId) {
+        const [classes, courses] = await Promise.all([getAll('timetables'), getAll('student_courses')]);
+        const map = new Map();
+        const add = (code, name, credits) => {
+            const key = (code || name || '').trim().toLowerCase();
+            if (!key) return;
+            if (!map.has(key)) {
+                map.set(key, {
+                    courseKey: key,
+                    courseCode: code || '',
+                    courseName: name || code || 'Học phần',
+                    credits: Number(credits) || 3,
+                });
+            } else if (credits && map.get(key).credits === 3) {
+                map.get(key).credits = Number(credits);
+            }
+        };
+        classes.filter((c) => !semId || c.semesterId === semId).forEach((c) => add(c.courseCode, c.courseName, 3));
+        courses.filter((c) => !semId || c.semesterId === semId || c.courseStatus === 'in_progress').forEach((c) => add(c.courseCode, c.courseName, c.credits));
+        return Array.from(map.values());
+    }
+
+    async function logStudySession(durationMin, labelOverride = '') {
+        const semCourses = await discoverSemesterCourses(state.semesterId);
+        const picked = semCourses.find((c) => c.courseKey === timerState.selectedCourseKey);
+        const courseName = (labelOverride || timerState.customTopic || picked?.courseName || 'Tự học chung').trim();
+        await putItem('study_sessions', {
+            sessionId: uid('ss'),
+            courseCode: picked?.courseCode || '',
+            courseName,
+            durationMin: Math.max(1, Math.round(durationMin)),
+            mode: `pomodoro_${timerState.presetMin}`,
+            note: '',
+            completedAt: new Date().toISOString(),
+        });
+        toast(`Đã lưu ${Math.round(durationMin)} phút tự học: ${courseName}!`, 'success');
+    }
+
+    function updateRingDom() {
+        const clockEl = container.querySelector('#pomoClock');
+        const arcEl = container.querySelector('#pomoArc');
+        if (!clockEl || !arcEl) return;
+        const total = Math.max(1, timerState.presetMin * 60);
+        const frac = Math.max(0, Math.min(1, timerState.remainingSec / total));
+        const circ = 2 * Math.PI * 82;
+        clockEl.textContent = formatClock(timerState.remainingSec);
+        arcEl.setAttribute('stroke-dashoffset', String(circ * (1 - frac)));
+    }
+
+    function startTicker() {
+        if (timerState.running) return;
+        timerState.running = true;
+        timerState.intervalId = setInterval(async () => {
+            timerState.remainingSec -= 1;
+            if (timerState.remainingSec <= 0) {
+                clearTicker();
+                timerState.remainingSec = 0;
+                updateRingDom();
+                if (timerState.soundOn) playGentleBeep();
+                await logStudySession(timerState.presetMin);
+                timerState.remainingSec = timerState.presetMin * 60;
+                paint();
+                return;
+            }
+            updateRingDom();
+        }, 1000);
+    }
+
+    async function paint() {
+        const sem = semesters.find((s) => s.semesterId === state.semesterId) || curSem;
+        const [sessions, attLogs, courses, exams, reminders] = await Promise.all([
+            getAll('study_sessions'),
+            getAll('attendance_logs'),
+            getAll('student_courses'),
+            getAll('examinations'),
+            getAll('reminders'),
+        ]);
+        const semCourses = await discoverSemesterCourses(state.semesterId);
+
+        const today = todayIso();
+        const todayMins = sessions
+            .filter((s) => String(s.completedAt || '').slice(0, 10) === today)
+            .reduce((acc, s) => acc + (Number(s.durationMin) || 0), 0);
+        const streak = computeStreak(sessions);
+
+        container.innerHTML = `
+            <section class="hero-blue">
+                <div class="hero-top-row">
+                    <div>
+                        <div class="hero-meta">Tiện ích đồng hành cùng sinh viên UED · Local-first</div>
+                        <h1 class="hero-title">Tự học &amp; Tiện ích</h1>
+                    </div>
+                    <div class="row">
+                        <span class="badge badge-yellow tabular">${todayMins} phút hôm nay</span>
+                        ${streak > 0 ? `<span class="badge badge-green tabular">Chuỗi ${streak} ngày</span>` : ''}
+                    </div>
+                </div>
+                <div class="small" style="opacity:0.9;margin-top:6px;">Bấm giờ tập trung, theo dõi giới hạn vắng 20% cấm thi, dự toán học phí tín chỉ và tạo lộ trình ôn thi tự động.</div>
+            </section>
+
+            <div class="segmented" style="margin-bottom:16px;">
+                <button class="seg-btn ${state.tab === 'pomodoro' ? 'active' : ''}" data-tab="pomodoro">${icon('timer')} Tự học</button>
+                <button class="seg-btn ${state.tab === 'attendance' ? 'active' : ''}" data-tab="attendance">${icon('user-check')} Chuyên cần 20%</button>
+                <button class="seg-btn ${state.tab === 'tuition' ? 'active' : ''}" data-tab="tuition">${icon('wallet')} Học phí</button>
+                <button class="seg-btn ${state.tab === 'exam_prep' ? 'active' : ''}" data-tab="exam_prep">${icon('sparkles')} Trợ lý ôn thi</button>
+            </div>
+
+            <div id="studyTabBody"></div>
+        `;
+        renderIcons(container);
+
+        container.querySelectorAll('[data-tab]').forEach((btn) => {
+            btn.onclick = () => {
+                state.tab = btn.dataset.tab;
+                paint();
+            };
+        });
+
+        const body = container.querySelector('#studyTabBody');
+
+        // ── TAB 1: POMODORO & STUDY LOG ───────────────────────────
+        if (state.tab === 'pomodoro') {
+            const circ = 2 * Math.PI * 82;
+            const total = Math.max(1, timerState.presetMin * 60);
+            const frac = Math.max(0, Math.min(1, timerState.remainingSec / total));
+            const sortedSessions = [...sessions].sort((a, b) => String(b.completedAt || '').localeCompare(String(a.completedAt || '')));
+            const bySubject = new Map();
+            sortedSessions.forEach((s) => {
+                const k = s.courseName || 'Tự học chung';
+                bySubject.set(k, (bySubject.get(k) || 0) + (Number(s.durationMin) || 0));
+            });
+            const subjectArr = Array.from(bySubject.entries()).sort((a, b) => b[1] - a[1]).slice(0, 5);
+            const maxSubMin = Math.max(1, ...subjectArr.map((x) => x[1]));
+
+            body.innerHTML = `
+                <div class="grid grid-2">
+                    <div class="card stack" style="align-items:center;text-align:center;">
+                        <div class="row" style="justify-content:center;gap:6px;">
+                            ${PRESETS.map((p) => `
+                                <button class="chip ${timerState.presetMin === p.min ? 'active' : ''}" data-preset="${p.min}">${esc(p.label)}</button>
+                            `).join('')}
+                        </div>
+
+                        <div class="pomo-ring-wrap">
+                            <svg viewBox="0 0 190 190" class="pomo-svg" aria-label="Đồng hồ tập trung">
+                                <circle cx="95" cy="95" r="82" fill="none" stroke="var(--muted)" stroke-width="11" />
+                                <circle id="pomoArc" cx="95" cy="95" r="82" fill="none" stroke="var(--blue)" stroke-width="11"
+                                    stroke-linecap="round" transform="rotate(-90 95 95)"
+                                    stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${(circ * (1 - frac)).toFixed(2)}" />
+                            </svg>
+                            <div class="pomo-center">
+                                <div id="pomoClock" class="pomo-clock tabular">${formatClock(timerState.remainingSec)}</div>
+                                <div class="xs muted">${timerState.running ? 'Đang tập trung...' : 'Sẵn sàng'}</div>
+                            </div>
+                        </div>
+
+                        <div class="form-grid" style="width:100%;text-align:left;">
+                            <div class="field">
+                                <label>Môn đang học</label>
+                                <select class="select" id="pomoCourse">
+                                    <option value="">-- Tự học chung --</option>
+                                    ${semCourses.map((c) => `<option value="${esc(c.courseKey)}" ${timerState.selectedCourseKey === c.courseKey ? 'selected' : ''}>${esc(c.courseName)}</option>`).join('')}
+                                </select>
+                            </div>
+                            <div class="field">
+                                <label>Chủ đề / ghi chú nhanh</label>
+                                <input class="input" id="pomoTopic" value="${esc(timerState.customTopic)}" placeholder="Vd: Ôn chương 3 cây nhị phân" />
+                            </div>
+                        </div>
+
+                        <div class="row" style="justify-content:center;gap:8px;">
+                            <button class="btn ${timerState.running ? 'btn-yellow' : 'btn-primary'}" id="btnPomoToggle">${icon(timerState.running ? 'pause' : 'play')} ${timerState.running ? 'Tạm dừng' : 'Bắt đầu'}</button>
+                            <button class="btn btn-outline" id="btnPomoReset">${icon('rotate-ccw')} Đặt lại</button>
+                            <button class="btn btn-success" id="btnPomoLogNow">${icon('check')} Hoàn thành &amp; Lưu</button>
+                        </div>
+
+                        <label class="row xs muted" style="cursor:pointer;">
+                            <input type="checkbox" id="chkPomoSound" ${timerState.soundOn ? 'checked' : ''} />
+                            Phát âm báo nhẹ khi hết giờ
+                        </label>
+                    </div>
+
+                    <div class="stack">
+                        <div class="grid grid-3" style="gap:10px;">
+                            <div class="kpi-card">
+                                <div class="kpi-label">Hôm nay</div>
+                                <div class="kpi-val tabular" style="color:var(--blue);">${todayMins}<span class="small muted">p</span></div>
+                            </div>
+                            <div class="kpi-card">
+                                <div class="kpi-label">Chuỗi ngày</div>
+                                <div class="kpi-val tabular" style="color:var(--green);">${streak}</div>
+                            </div>
+                            <div class="kpi-card">
+                                <div class="kpi-label">Tổng phiên</div>
+                                <div class="kpi-val tabular">${sessions.length}</div>
+                            </div>
+                        </div>
+
+                        <div class="card">
+                            <div class="card-title"><span>Phân bổ theo môn học</span></div>
+                            ${subjectArr.length ? `
+                                <div class="stack" style="gap:8px;">
+                                    ${subjectArr.map(([name, mins]) => `
+                                        <div>
+                                            <div class="row-between small" style="margin-bottom:3px;">
+                                                <span class="fw-600">${esc(name)}</span>
+                                                <span class="tabular muted">${mins} phút</span>
+                                            </div>
+                                            <div class="progress-track"><div class="progress-fill" style="width:${Math.round((mins / maxSubMin) * 100)}%;"></div></div>
+                                        </div>
+                                    `).join('')}
+                                </div>
+                            ` : `<p class="small muted" style="margin:0;">Chưa có phiên tự học nào. Nhấn <strong>Bắt đầu</strong> hoặc <strong>Hoàn thành &amp; Lưu</strong> để ghi nhận.</p>`}
+                        </div>
+
+                        <div class="card">
+                            <div class="card-title"><span>Nhật ký gần đây</span></div>
+                            ${sortedSessions.length ? `
+                                <div class="stack" style="gap:8px;">
+                                    ${sortedSessions.slice(0, 6).map((s) => `
+                                        <div class="row-between" style="border:1px solid var(--border);border-radius:12px;padding:8px 12px;">
+                                            <div>
+                                                <div class="fw-700 small">${esc(s.courseName)}</div>
+                                                <div class="xs muted tabular">${esc((s.completedAt || '').replace('T', ' ').slice(0, 16))} · <strong>${s.durationMin} phút</strong></div>
+                                            </div>
+                                            <button class="btn btn-outline btn-sm btn-icon" data-del-ss="${esc(s.sessionId)}" aria-label="Xóa phiên">${icon('trash-2')}</button>
+                                        </div>
+                                    `).join('')}
+                                </div>
+                            ` : `<p class="small muted" style="margin:0;">Chưa có dữ liệu.</p>`}
+                        </div>
+                    </div>
+                </div>
+            `;
+            renderIcons(body);
+
+            body.querySelectorAll('[data-preset]').forEach((btn) => {
+                btn.onclick = () => {
+                    clearTicker();
+                    timerState.presetMin = Number(btn.dataset.preset);
+                    timerState.remainingSec = timerState.presetMin * 60;
+                    paint();
+                };
+            });
+            body.querySelector('#pomoCourse').onchange = (e) => { timerState.selectedCourseKey = e.target.value; };
+            body.querySelector('#pomoTopic').oninput = (e) => { timerState.customTopic = e.target.value; };
+            body.querySelector('#chkPomoSound').onchange = (e) => { timerState.soundOn = e.target.checked; };
+            body.querySelector('#btnPomoToggle').onclick = () => {
+                if (timerState.running) clearTicker();
+                else startTicker();
+                paint();
+            };
+            body.querySelector('#btnPomoReset').onclick = () => {
+                clearTicker();
+                timerState.remainingSec = timerState.presetMin * 60;
+                paint();
+            };
+            body.querySelector('#btnPomoLogNow').onclick = async () => {
+                const elapsedSec = Math.max(60, timerState.presetMin * 60 - timerState.remainingSec);
+                const minsToSave = timerState.remainingSec === timerState.presetMin * 60
+                    ? timerState.presetMin
+                    : Math.max(1, Math.round(elapsedSec / 60));
+                clearTicker();
+                await logStudySession(minsToSave);
+                timerState.remainingSec = timerState.presetMin * 60;
+                paint();
+            };
+            body.querySelectorAll('[data-del-ss]').forEach((btn) => {
+                btn.onclick = async () => {
+                    await deleteItem('study_sessions', btn.dataset.delSs);
+                    toast('Đã xóa phiên tự học', 'success');
+                    paint();
+                };
+            });
+            return;
+        }
+
+        // ── TAB 2: ATTENDANCE 20% TRACKER ─────────────────────────
+        if (state.tab === 'attendance') {
+            const logMap = new Map();
+            attLogs.filter((l) => !state.semesterId || l.semesterId === state.semesterId).forEach((l) => logMap.set(l.courseKey, l));
+
+            // Merge discovered courses + any manually added attendance records
+            const rows = [...semCourses];
+            logMap.forEach((l) => {
+                if (!rows.some((r) => r.courseKey === l.courseKey)) {
+                    rows.push({ courseKey: l.courseKey, courseCode: l.courseCode, courseName: l.courseName, credits: l.credits || 3 });
+                }
+            });
+
+            body.innerHTML = `
+                <div class="card" style="margin-bottom:14px;">
+                    <div class="row-between">
+                        <div>
+                            <div class="fw-800">Theo dõi chuyên cần &amp; Giới hạn vắng 20% (Quy chế UED)</div>
+                            <div class="xs muted">Sinh viên nghỉ vượt quá 20% tổng số tiết của học phần có nguy cơ bị cấm thi kết thúc học phần. (Mặc định 1 TC = 15 tiết, có thể chỉnh theo môn.)</div>
+                        </div>
+                        <select class="select" id="attSemSel" style="width:auto;min-width:150px;">
+                            ${semesters.map((s) => `<option value="${esc(s.semesterId)}" ${s.semesterId === state.semesterId ? 'selected' : ''}>${esc(semesterShortLabel(s))}</option>`).join('')}
+                        </select>
+                    </div>
+                </div>
+
+                ${rows.length ? `
+                    <div class="stack">
+                        ${rows.map((c) => {
+                            const existing = logMap.get(c.courseKey);
+                            const credits = existing?.credits || c.credits || 3;
+                            const totalPeriods = existing?.totalPeriods || credits * 15;
+                            const maxAllowed = Math.max(1, Math.floor(totalPeriods * 0.2));
+                            const absences = Array.isArray(existing?.absences) ? existing.absences : [];
+                            const absentPeriods = absences.reduce((acc, a) => acc + (Number(a.periods) || 0), 0);
+                            const ratio = absentPeriods / maxAllowed;
+                            const pct = Math.min(100, Math.round(ratio * 100));
+                            const statusCls = ratio >= 0.85 ? 'danger' : (ratio >= 0.5 ? 'warn' : 'safe');
+                            const badgeCls = ratio >= 0.85 ? 'badge-red' : (ratio >= 0.5 ? 'badge-orange' : 'badge-green');
+                            const badgeText = absentPeriods > maxAllowed ? 'Vượt 20% — Nguy cơ cấm thi!' : (ratio >= 0.85 ? 'Sát giới hạn cấm thi!' : (ratio >= 0.5 ? 'Cần chú ý' : 'An toàn'));
+                            const expanded = state.expandedCourseKey === c.courseKey || state.expandedCourseKey === c.courseCode;
+                            return `
+                                <div class="card att-card">
+                                    <div class="row-between" style="margin-bottom:8px;">
+                                        <div>
+                                            <div class="fw-800">${esc(c.courseName)}</div>
+                                            <div class="xs muted tabular">${c.courseCode ? `${esc(c.courseCode)} · ` : ''}${credits} TC · Tổng ${totalPeriods} tiết · Tối đa nghỉ <strong>${maxAllowed} tiết</strong></div>
+                                        </div>
+                                        <span class="badge ${badgeCls}">${badgeText}</span>
+                                    </div>
+                                    <div class="row-between xs tabular" style="margin-bottom:4px;">
+                                        <span>Đã vắng: <strong>${absentPeriods} / ${maxAllowed} tiết</strong> (${Math.round((absentPeriods / totalPeriods) * 100)}% học phần)</span>
+                                        <span>Còn được nghỉ: <strong>${Math.max(0, maxAllowed - absentPeriods)} tiết</strong></span>
+                                    </div>
+                                    <div class="att-meter"><div class="att-fill ${statusCls}" style="width:${pct}%;"></div></div>
+                                    <div class="row-between" style="margin-top:10px;">
+                                        <div class="row" style="gap:6px;">
+                                            <button class="btn btn-danger btn-sm" data-abs-quick="${esc(c.courseKey)}" data-cname="${esc(c.courseName)}" data-ccode="${esc(c.courseCode)}" data-cr="${credits}">${icon('plus')} Vắng 1 buổi (3 tiết)</button>
+                                            <button class="btn btn-outline btn-sm" data-abs-toggle="${esc(c.courseKey)}">${expanded ? 'Ẩn chi tiết' : `Chi tiết (${absences.length})`}</button>
+                                        </div>
+                                        ${absences.length ? `<button class="btn btn-outline btn-sm" data-abs-undo="${esc(c.courseKey)}">Hoàn tác</button>` : ''}
+                                    </div>
+                                    ${expanded ? `
+                                        <div class="stack" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);gap:8px;">
+                                            <div class="row" style="gap:8px;align-items:end;">
+                                                <div class="field" style="width:120px;"><label>Tổng số tiết môn</label><input class="input tabular" type="number" min="5" max="150" data-total-p="${esc(c.courseKey)}" value="${totalPeriods}" /></div>
+                                                <div class="field" style="width:130px;"><label>Ngày vắng</label><input class="input tabular" type="date" id="absDate_${esc(c.courseKey)}" value="${todayIso()}" /></div>
+                                                <div class="field" style="width:86px;"><label>Số tiết</label><input class="input tabular" type="number" min="1" max="10" id="absPeriods_${esc(c.courseKey)}" value="2" /></div>
+                                                <div class="field" style="flex:1;min-width:120px;"><label>Lý do</label><input class="input" id="absNote_${esc(c.courseKey)}" placeholder="Ốm / công tác..." /></div>
+                                                <button class="btn btn-primary btn-sm" data-abs-add="${esc(c.courseKey)}" data-cname="${esc(c.courseName)}" data-ccode="${esc(c.courseCode)}" data-cr="${credits}">Lưu</button>
+                                            </div>
+                                            ${absences.map((a) => `
+                                                <div class="row-between xs" style="background:var(--muted);padding:6px 10px;border-radius:10px;">
+                                                    <span class="tabular"><strong>${esc(a.date)}</strong> · ${a.periods} tiết ${a.note ? `· ${esc(a.note)}` : ''}</span>
+                                                    <button class="btn btn-outline btn-sm" style="padding:2px 8px;" data-abs-del="${esc(c.courseKey)}|${esc(a.id)}">Xóa</button>
+                                                </div>
+                                            `).join('') || '<div class="xs muted">Chưa ghi nhận buổi vắng nào.</div>'}
+                                        </div>
+                                    ` : ''}
+                                </div>
+                            `;
+                        }).join('')}
+                    </div>
+                ` : `
+                    <div class="card empty-state">
+                        <div class="empty-icon">${icon('user-check')}</div>
+                        <h4>Chưa có môn học trong học kỳ này</h4>
+                        <p>Nhập thời khóa biểu hoặc bảng điểm học kỳ để hệ thống tự động lập danh sách theo dõi chuyên cần.</p>
+                        <button class="btn btn-primary" id="btnGoOcrAtt">${icon('camera')} Quét TKB bằng OCR</button>
+                    </div>
+                `}
+            `;
+            renderIcons(body);
+
+            const semSel = body.querySelector('#attSemSel');
+            if (semSel) semSel.onchange = (e) => { state.semesterId = e.target.value; paint(); };
+            const goOcr = body.querySelector('#btnGoOcrAtt');
+            if (goOcr) goOcr.onclick = () => navigate('ocr', { type: 'timetable' });
+
+            async function upsertAttendance(courseKey, meta, mutate) {
+                const existing = logMap.get(courseKey) || {
+                    attendanceId: uid('att'),
+                    semesterId: state.semesterId || 'default',
+                    courseKey,
+                    courseCode: meta.code || '',
+                    courseName: meta.name || courseKey,
+                    credits: Number(meta.cr) || 3,
+                    totalPeriods: (Number(meta.cr) || 3) * 15,
+                    absences: [],
+                };
+                existing.absences = Array.isArray(existing.absences) ? [...existing.absences] : [];
+                mutate(existing);
+                existing.maxAllowedPeriods = Math.max(1, Math.floor((existing.totalPeriods || 45) * 0.2));
+                existing.updatedAt = new Date().toISOString();
+                await putItem('attendance_logs', existing);
+                logMap.set(courseKey, existing);
+            }
+
+            body.querySelectorAll('[data-abs-quick]').forEach((btn) => {
+                btn.onclick = async () => {
+                    const key = btn.dataset.absQuick;
+                    await upsertAttendance(key, { name: btn.dataset.cname, code: btn.dataset.ccode, cr: btn.dataset.cr }, (rec) => {
+                        rec.absences.push({ id: uid('ab'), date: todayIso(), periods: 3, excused: false, note: 'Nghỉ 1 buổi' });
+                    });
+                    toast('Đã ghi nhận vắng 3 tiết', 'info');
+                    paint();
+                };
+            });
+            body.querySelectorAll('[data-abs-undo]').forEach((btn) => {
+                btn.onclick = async () => {
+                    const key = btn.dataset.absUndo;
+                    const rec = logMap.get(key);
+                    if (!rec || !rec.absences?.length) return;
+                    rec.absences.pop();
+                    rec.updatedAt = new Date().toISOString();
+                    await putItem('attendance_logs', rec);
+                    toast('Đã hoàn tác buổi vắng gần nhất', 'success');
+                    paint();
+                };
+            });
+            body.querySelectorAll('[data-abs-toggle]').forEach((btn) => {
+                btn.onclick = () => {
+                    const key = btn.dataset.absToggle;
+                    state.expandedCourseKey = state.expandedCourseKey === key ? '' : key;
+                    paint();
+                };
+            });
+            body.querySelectorAll('[data-total-p]').forEach((inp) => {
+                inp.onchange = async () => {
+                    const key = inp.dataset.totalP;
+                    const found = rows.find((r) => r.courseKey === key);
+                    await upsertAttendance(key, { name: found?.courseName, code: found?.courseCode, cr: found?.credits }, (rec) => {
+                        rec.totalPeriods = Math.max(5, Number(inp.value) || 45);
+                    });
+                    toast('Đã cập nhật tổng số tiết', 'success');
+                    paint();
+                };
+            });
+            body.querySelectorAll('[data-abs-add]').forEach((btn) => {
+                btn.onclick = async () => {
+                    const key = btn.dataset.absAdd;
+                    const dateEl = body.querySelector(`[id="absDate_${key}"]`);
+                    const pEl = body.querySelector(`[id="absPeriods_${key}"]`);
+                    const nEl = body.querySelector(`[id="absNote_${key}"]`);
+                    await upsertAttendance(key, { name: btn.dataset.cname, code: btn.dataset.ccode, cr: btn.dataset.cr }, (rec) => {
+                        rec.absences.push({
+                            id: uid('ab'),
+                            date: dateEl?.value || todayIso(),
+                            periods: Math.max(1, Number(pEl?.value) || 2),
+                            excused: false,
+                            note: (nEl?.value || '').trim(),
+                        });
+                    });
+                    toast('Đã thêm bản ghi vắng học', 'success');
+                    paint();
+                };
+            });
+            body.querySelectorAll('[data-abs-del]').forEach((btn) => {
+                btn.onclick = async () => {
+                    const [key, abId] = btn.dataset.absDel.split('|');
+                    const rec = logMap.get(key);
+                    if (!rec) return;
+                    rec.absences = (rec.absences || []).filter((a) => a.id !== abId);
+                    await putItem('attendance_logs', rec);
+                    toast('Đã xóa bản ghi vắng', 'success');
+                    paint();
+                };
+            });
+            return;
+        }
+
+        // ── TAB 3: TUITION ESTIMATOR ──────────────────────────────
+        if (state.tab === 'tuition') {
+            const semCourses = courses.filter((c) => !state.semesterId || c.semesterId === state.semesterId);
+            const autoNew = semCourses.filter((c) => (Number(c.attemptNumber) || 1) === 1).reduce((s, c) => s + (Number(c.credits) || 0), 0);
+            const autoRetake = semCourses.filter((c) => (Number(c.attemptNumber) || 1) >= 2).reduce((s, c) => s + (Number(c.credits) || 0), 0);
+            const newCr = state.overrideNewCredits !== null ? state.overrideNewCredits : autoNew;
+            const retakeCr = state.overrideRetakeCredits !== null ? state.overrideRetakeCredits : autoRetake;
+
+            const newFee = state.tuitionType === 'su_pham' ? 0 : newCr * state.ratePerCredit;
+            const retakeFee = retakeCr * state.ratePerCredit * state.retakeMultiplier;
+            const totalFee = newFee + retakeFee;
+            const monthlySave = totalFee / 4;
+
+            body.innerHTML = `
+                <div class="grid grid-2">
+                    <div class="card stack">
+                        <div class="fw-800">Cấu hình dự toán học phí UED</div>
+                        <div class="field">
+                            <label>Học kỳ tính toán</label>
+                            <select class="select" id="tuiSemSel">
+                                ${semesters.map((s) => `<option value="${esc(s.semesterId)}" ${s.semesterId === state.semesterId ? 'selected' : ''}>${esc(semesterShortLabel(s))}</option>`).join('')}
+                            </select>
+                        </div>
+                        <div class="segmented">
+                            <button class="seg-btn ${state.tuitionType === 'su_pham' ? 'active' : ''}" data-tui-type="su_pham">Sư phạm (NĐ 116)</button>
+                            <button class="seg-btn ${state.tuitionType === 'ngoai_sp' ? 'active' : ''}" data-tui-type="ngoai_sp">Ngoài Sư phạm</button>
+                        </div>
+                        <div class="form-grid">
+                            <div class="field"><label>Số TC học lần đầu</label><input class="input tabular" type="number" min="0" id="tuiNewCr" value="${newCr}" /></div>
+                            <div class="field"><label>Số TC học lại / cải thiện</label><input class="input tabular" type="number" min="0" id="tuiRetCr" value="${retakeCr}" /></div>
+                            <div class="field"><label>Đơn giá (đ/tín chỉ)</label><input class="input tabular" type="number" step="10000" min="0" id="tuiRate" value="${state.ratePerCredit}" /></div>
+                            <div class="field"><label>Hệ số học lại</label><input class="input tabular" type="number" step="0.1" min="0.5" max="3" id="tuiMult" value="${state.retakeMultiplier}" /></div>
+                        </div>
+                        <div class="warn-strip xs">Số liệu mang tính <strong>ước tính</strong> theo đơn giá bạn nhập — vui lòng đối chiếu thông báo thu học phí chính thức trên cổng sinh viên UED.</div>
+                    </div>
+
+                    <div class="stack">
+                        <div class="card-yellow">
+                            <div class="xs fw-800">TỔNG HỌC PHÍ DỰ KIẾN</div>
+                            <div class="tabular fw-800" style="font-size:32px;margin:4px 0;">${formatVnd(totalFee)}</div>
+                            <div class="small fw-600">${state.tuitionType === 'su_pham' ? 'Học phí lần đầu miễn theo Nghị định 116 (+ hỗ trợ 3,63 triệu/tháng).' : `Tương đương tiết kiệm khoảng ${formatVnd(monthlySave)}/tháng trong 4 tháng.`}</div>
+                        </div>
+                        <div class="card stack" style="gap:10px;">
+                            <div class="row-between small"><span>Học phí chính quy (${newCr} TC)</span><strong class="tabular">${formatVnd(newFee)}</strong></div>
+                            <div class="row-between small"><span>Học phí học lại / cải thiện (${retakeCr} TC)</span><strong class="tabular">${formatVnd(retakeFee)}</strong></div>
+                            <div class="field" style="padding-top:8px;border-top:1px solid var(--border);">
+                                <label>Hạn đóng học phí để tạo nhắc nhở</label>
+                                <input class="input tabular" type="date" id="tuiDueDate" value="${esc(state.tuitionDueDate)}" />
+                            </div>
+                            <button class="btn btn-primary" id="btnAddTuitionRem">${icon('bell-plus')} Tạo nhắc hạn đóng học phí</button>
+                        </div>
+                    </div>
+                </div>
+            `;
+            renderIcons(body);
+
+            body.querySelector('#tuiSemSel').onchange = (e) => {
+                state.semesterId = e.target.value;
+                state.overrideNewCredits = null;
+                state.overrideRetakeCredits = null;
+                paint();
+            };
+            body.querySelectorAll('[data-tui-type]').forEach((b) => {
+                b.onclick = () => { state.tuitionType = b.dataset.tuiType; paint(); };
+            });
+            body.querySelector('#tuiNewCr').onchange = (e) => { state.overrideNewCredits = Math.max(0, Number(e.target.value) || 0); paint(); };
+            body.querySelector('#tuiRetCr').onchange = (e) => { state.overrideRetakeCredits = Math.max(0, Number(e.target.value) || 0); paint(); };
+            body.querySelector('#tuiRate').onchange = (e) => { state.ratePerCredit = Math.max(0, Number(e.target.value) || 0); paint(); };
+            body.querySelector('#tuiMult').onchange = (e) => { state.retakeMultiplier = Math.max(0.5, Number(e.target.value) || 1); paint(); };
+            body.querySelector('#tuiDueDate').onchange = (e) => { state.tuitionDueDate = e.target.value; };
+            body.querySelector('#btnAddTuitionRem').onclick = async () => {
+                await putItem('reminders', {
+                    reminderId: uid('rm'),
+                    title: `Đóng học phí ${semesterShortLabel(sem)} (${formatVnd(totalFee)})`,
+                    description: `Dự toán từ UED Calculate: ${newCr} TC lần đầu, ${retakeCr} TC học lại.`,
+                    subject: '',
+                    category: 'tuition',
+                    dueDate: `${state.tuitionDueDate || todayIso()}T17:00`,
+                    priority: 'high',
+                    isCompleted: false,
+                    notificationSettings: { leads: ['7d', '3d', '1d'] },
+                });
+                toast('Đã tạo nhắc hạn đóng học phí!', 'success');
+            };
+            return;
+        }
+
+        // ── TAB 4: SMART EXAM READINESS ───────────────────────────
+        const upcoming = exams
+            .filter((e) => e.status !== 'completed' && e.examDate)
+            .map((e) => ({ ...e, cd: formatCountdown(e.examDate, e.startTime) }))
+            .filter((e) => !e.cd.past)
+            .sort((a, b) => (a.examDate + (a.startTime || '')).localeCompare(b.examDate + (b.startTime || '')));
+
+        // Detect heavy exam clusters (>= 2 exams within 3 days)
+        const clusters = [];
+        for (let i = 0; i < upcoming.length - 1; i++) {
+            const d1 = new Date(`${upcoming[i].examDate}T00:00:00`).getTime();
+            const d2 = new Date(`${upcoming[i + 1].examDate}T00:00:00`).getTime();
+            const diffDays = Math.round((d2 - d1) / 86400000);
+            if (diffDays >= 0 && diffDays <= 3) {
+                clusters.push(`${upcoming[i].courseName} ↔ ${upcoming[i + 1].courseName} (cách ${diffDays} ngày)`);
+            }
+        }
+
+        body.innerHTML = `
+            ${clusters.length ? `
+                <div class="error-strip" style="margin-bottom:14px;">
+                    ${icon('alert-triangle')}
+                    <div>
+                        <strong>Phát hiện ${clusters.length} cụm lịch thi sát nhau (≤ 3 ngày):</strong>
+                        ${clusters.map((c) => `<div>${esc(c)}</div>`).join('')}
+                    </div>
+                </div>
+            ` : ''}
+
+            ${upcoming.length ? `
+                <div class="stack">
+                    ${upcoming.map((ex) => {
+                        const linked = reminders.filter((r) => r.examRefId === ex.examId);
+                        const done = linked.filter((r) => r.isCompleted).length;
+                        const pct = linked.length ? Math.round((done / linked.length) * 100) : 0;
+                        return `
+                            <div class="card">
+                                <div class="row-between" style="margin-bottom:8px;">
+                                    <div>
+                                        <div class="fw-800">${esc(ex.courseName)}</div>
+                                        <div class="xs muted tabular">Ngày thi: ${esc(ex.examDate)} · ${esc(ex.startTime || '—')} · Phòng ${esc(ex.classroom || '—')}</div>
+                                    </div>
+                                    <span class="badge ${ex.cd.days !== null && ex.cd.days <= 3 ? 'badge-red' : 'badge-blue'} tabular">Còn ${esc(ex.cd.label)} ${esc(ex.cd.unit || '')}</span>
+                                </div>
+                                ${linked.length ? `
+                                    <div style="margin-bottom:10px;">
+                                        <div class="row-between xs" style="margin-bottom:3px;"><span>Độ sẵn sàng ôn thi</span><strong class="tabular">${done}/${linked.length} nhiệm vụ (${pct}%)</strong></div>
+                                        <div class="progress-track"><div class="progress-fill" style="width:${pct}%;background:var(--green);"></div></div>
+                                    </div>
+                                ` : `<div class="xs muted" style="margin-bottom:10px;">Chưa có lộ trình ôn thi tự động cho môn này.</div>`}
+                                <div class="row" style="gap:8px;">
+                                    <button class="btn ${linked.length ? 'btn-soft' : 'btn-primary'} btn-sm" data-gen-prep="${esc(ex.examId)}">${icon('sparkles')} ${linked.length ? 'Cập nhật lộ trình ôn thi' : 'Tạo lộ trình ôn thi (3 mốc)'}</button>
+                                    <button class="btn btn-outline btn-sm" data-go-rem>Xem nhắc nhở</button>
+                                </div>
+                            </div>
+                        `;
+                    }).join('')}
+                </div>
+            ` : `
+                <div class="card empty-state">
+                    <div class="empty-icon">${icon('sparkles')}</div>
+                    <h4>Chưa có lịch thi sắp tới để lập kế hoạch ôn</h4>
+                    <p>Quét ảnh lịch thi bằng OCR hoặc thêm lịch thi thủ công — trợ lý sẽ tự sinh các mốc ôn tập T-7, T-3 và T-1 ngày.</p>
+                    <button class="btn btn-primary" id="btnGoOcrExam">${icon('camera')} Quét ảnh lịch thi</button>
+                </div>
+            `}
+        `;
+        renderIcons(body);
+
+        const goEx = body.querySelector('#btnGoOcrExam');
+        if (goEx) goEx.onclick = () => navigate('ocr', { type: 'exam' });
+        body.querySelectorAll('[data-go-rem]').forEach((b) => { b.onclick = () => navigate('reminders'); });
+        body.querySelectorAll('[data-gen-prep]').forEach((btn) => {
+            btn.onclick = async () => {
+                const ex = upcoming.find((x) => x.examId === btn.dataset.genPrep);
+                if (!ex) return;
+                const existingTitles = new Set(reminders.filter((r) => r.examRefId === ex.examId).map((r) => r.title));
+                const plan = [
+                    { offset: -7, label: `Hệ thống đề cương: ${ex.courseName}`, desc: 'Tổng hợp slide, công thức và câu hỏi trọng tâm.', prio: 'medium' },
+                    { offset: -3, label: `Luyện đề mẫu: ${ex.courseName}`, desc: 'Làm thử đề cũ và rà soát phần còn yếu.', prio: 'high' },
+                    { offset: -1, label: `Tổng ôn & kiểm tra phòng/SBD: ${ex.courseName}`, desc: `Phòng ${ex.classroom || '—'} · SBD ${ex.sbd || '—'} · Giờ ${ex.startTime || '—'}.`, prio: 'high' },
+                ];
+                let added = 0;
+                for (const step of plan) {
+                    if (existingTitles.has(step.label)) continue;
+                    await putItem('reminders', {
+                        reminderId: uid('rm'),
+                        examRefId: ex.examId,
+                        title: step.label,
+                        description: step.desc,
+                        subject: ex.courseName,
+                        category: 'midterm',
+                        dueDate: `${addDaysIso(ex.examDate, step.offset)}T19:00`,
+                        priority: step.prio,
+                        isCompleted: false,
+                        notificationSettings: { leads: ['1d', '3h'] },
+                    });
+                    added += 1;
+                }
+                toast(added > 0 ? `Đã tạo ${added} mốc ôn thi cho ${ex.courseName}!` : 'Lộ trình ôn thi đã tồn tại đầy đủ.', 'success');
+                paint();
+            };
+        });
+    }
+
+    paint();
+}

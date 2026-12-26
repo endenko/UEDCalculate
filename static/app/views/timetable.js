@@ -335,13 +335,20 @@ export async function renderTimetable(container, navigate, params = {}) {
                         <div><div class="xs muted">Loại hình</div><div class="fw-700">${esc(cl.classType || 'Lý thuyết')}</div></div>
                         ${cl.notes ? `<div style="grid-column:1/-1;"><div class="xs muted">Ghi chú</div><div>${esc(cl.notes)}</div></div>` : ''}
                     </div>
-                    <div class="row-between" style="border-top:1px solid var(--border);padding-top:12px;">
+                    <div class="row-between" style="border-top:1px solid var(--border);padding-top:12px;flex-wrap:wrap;gap:8px;">
                         <button class="btn btn-danger btn-sm" id="btnQuickDel">${icon('trash-2')} Xóa</button>
-                        <button class="btn btn-primary btn-sm" id="btnQuickEdit">${icon('pencil')} Chỉnh sửa</button>
+                        <div class="row" style="gap:6px;">
+                            <button class="btn btn-soft btn-sm" id="btnQuickAtt">${icon('user-check')} Chuyên cần 20%</button>
+                            <button class="btn btn-primary btn-sm" id="btnQuickEdit">${icon('pencil')} Chỉnh sửa</button>
+                        </div>
                     </div>
                 </div>
             `,
             onMount: (root) => {
+                root.querySelector('#btnQuickAtt').onclick = () => {
+                    closeModal();
+                    navigate('study', { tab: 'attendance', courseCode: cl.courseCode || (cl.courseName || '').toLowerCase() });
+                };
                 root.querySelector('#btnQuickEdit').onclick = () => { closeModal(); openClassForm(cl); };
                 root.querySelector('#btnQuickDel').onclick = async () => {
                     const ok = await confirmDialog('Xóa buổi học', `Xóa "${cl.courseName}"?`, 'Xóa', true);
@@ -381,6 +388,7 @@ export async function renderTimetable(container, navigate, params = {}) {
                     </div>
                     <div class="row">
                         <button class="hero-pill-btn" data-ocr-tt>${icon('camera')} OCR TKB</button>
+                        <button class="hero-pill-btn" id="btnQrTimetable">${icon('qr-code')} Mã QR</button>
                         <button class="hero-pill-btn" id="btnSyncCal">${icon('calendar-arrow-up')} Đồng bộ lịch</button>
                     </div>
                 </div>
@@ -425,6 +433,38 @@ export async function renderTimetable(container, navigate, params = {}) {
 
         container.querySelector('[data-ocr-tt]').onclick = () => navigate('ocr', { type: 'timetable' });
         container.querySelector('#btnSyncCal').onclick = () => openCalendarSyncModal(state.semesterId);
+        container.querySelector('#btnQrTimetable').onclick = () => {
+            const summaryLines = [
+                `UED Calculate - TKB Tuan ${state.week} (${semesterShortLabel(sem)})`,
+                ...weekClasses.slice(0, 10).map((c) => `${shortDayLabel(c.weekday)} ${c.startTime}-${c.endTime}: ${c.courseName} (${c.classroom || '-'})`),
+            ];
+            const plain = summaryLines.join('\n').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd').replace(/Đ/g, 'D');
+            openModal({
+                title: `Mã QR tóm tắt TKB Tuần ${state.week}`,
+                html: `
+                    <div class="stack" style="align-items:center;text-align:center;">
+                        <div class="qr-share-box" id="ttQrShare"></div>
+                        <pre class="xs muted" style="text-align:left;width:100%;white-space:pre-wrap;background:var(--muted);padding:10px;border-radius:12px;margin:0;">${esc(summaryLines.join('\n'))}</pre>
+                        <div class="xs muted">Mã QR tạo trực tiếp trên thiết bị (ngoại tuyến) — không gửi dữ liệu lên máy chủ.</div>
+                    </div>
+                `,
+                onMount: (root) => {
+                    const box = root.querySelector('#ttQrShare');
+                    if (window.qrcode && box) {
+                        try {
+                            const qr = window.qrcode(0, 'L');
+                            qr.addData(plain.slice(0, 650));
+                            qr.make();
+                            box.innerHTML = qr.createImgTag(4, 8);
+                        } catch (_e) {
+                            box.textContent = 'Nội dung quá dài để tạo mã QR.';
+                        }
+                    } else if (box) {
+                        box.textContent = 'Thư viện QR chưa sẵn sàng.';
+                    }
+                },
+            });
+        };
         container.querySelector('#btnAddClass').onclick = () => openClassForm(null);
         container.querySelector('#ttSemSelect').onchange = (e) => { state.semesterId = e.target.value; paint(); };
         container.querySelectorAll('[data-view]').forEach((b) => { b.onclick = () => { state.view = b.dataset.view; paint(); }; });

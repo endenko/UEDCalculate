@@ -15,6 +15,7 @@ import { renderRoadmap } from './views/roadmap.js';
 import { renderCatalog } from './views/catalog.js';
 import { renderReminders } from './views/reminders.js';
 import { renderSettings } from './views/settings.js';
+import { renderStudyHub } from './views/study-hub.js';
 
 const ROUTES = {
     dashboard: { title: 'Tổng quan học tập', render: renderDashboard },
@@ -27,6 +28,7 @@ const ROUTES = {
     roadmap: { title: 'Tiến độ học tập', render: renderRoadmap },
     catalog: { title: 'Danh mục học phần', render: renderCatalog },
     reminders: { title: 'Nhắc nhở học tập', render: renderReminders },
+    study: { title: 'Tự học & Tiện ích SV', render: renderStudyHub },
     settings: { title: 'Cá nhân & Cài đặt', render: renderSettings },
 };
 

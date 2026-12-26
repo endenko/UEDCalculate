@@ -13,9 +13,9 @@ tags:
 ## Automated Backend & OCR Suite (`pytest`)
 
 - **Command**: `OCR_LIGHT=1 .venv/Scripts/python.exe -m pytest -q --ignore=tests/test_queue_gunicorn.py -k "not test_consumer_survives_fork"`
-- **Scope**: 67 upstream tests + 10 API v2/summary tests (`test_api_v2_and_ocr_summary.py`) + 10 OCR QA conditions (`test_ocr_qa_suite.py`) + 2 JS↔Python exact calculation parity tests (`test_calc_parity.py`).
+- **Scope**: 67 upstream tests + 10 API v2/summary tests (`test_api_v2_and_ocr_summary.py`) + 10 OCR QA conditions (`test_ocr_qa_suite.py`) + 2 JS↔Python exact calculation parity tests (`test_calc_parity.py`) + 8 real-image OCR regression tests (`test_real_ocr_samples.py`).
 - **Note**: `test_queue_gunicorn.py` and `test_consumer_survives_fork` are POSIX-only (`os.fork()` / `os.killpg()`) and skipped on Windows hosts.
-- **Result**: **89/89 PASSED** (`37.99s`).
+- **Result**: **97/97 PASSED** (`52.93s`).
 
 ## Browser E2E Verification (Playwright Headless Edge)
 
@@ -32,6 +32,10 @@ tags:
 | Test 5. What-If Simulation | Override `t4_3` `D → A` → `3,50` (`+1,00`); Reset → IndexedDB still `D`; BP/GK/CK & Decimal server verify | PASS |
 | Test 6. Offline Mode | Network disconnected → reload served by SW → IndexedDB records persisted | PASS |
 | Live Calendar Sync Modal | `.ics` download + Webcal subscription URL / QR + Google OAuth status check | PASS |
+| OCR Auto-Detect & Real Portal | `/api/ocr/auto` (`lich-thi.png` → `exam`, `B3-102`) & `/api/ocr/cpa` (`portal_hk2_2024.png` → `CPA 3.46`, `74 TC`, `ĐRL 90`) | PASS |
+| Study Hub (`#study`) | Pomodoro log, Attendance 20% tracker, Tuition Estimator (15 TC = 7.200.000 đ) + reminder, Exam Prep 3-task plan | PASS |
+| Offline QR Share Modal | Local `qrcode.js` summary cards on Timetable & Grades (zero upload) | PASS |
+| IndexedDB v2 Reload | `study_sessions` & `attendance_logs` persisted across full page reload | PASS |
 | Responsive Mobile | `390×844` viewport screenshots, zero horizontal overflow | PASS |
 | Console / Page Errors | `0` page errors, `0` unexpected console errors | PASS |
 
@@ -44,7 +48,7 @@ tags:
 
 ## Knowledge Graph
 
-- Re-indexed with **Graphify AST**: `82` code files, `1,125` nodes, `3,080` edges, `41` communities (`graphify-out/graph.json`).
+- Re-indexed with **Graphify AST**: `87` code files, `1,935` nodes, `5,073` edges, `82` communities (`graphify-out/graph.json`).
 
 ## Deployment
 
@@ -58,4 +62,4 @@ tags:
   - `POST /api/academic/grades/calculate` → `200 OK` (`scoped.cpa: 3.25`, `rule: "qd1586"`)
   - `POST /api/ocr/timetable` (`thoi-khoa-bieu.png`) → `200 OK` (`ma_hp: "31241014"`, `tiet: [1, 2]`, `tuan: [1, 5]`, `week_start: "2026-08-17"`, `confidence: 85`)
 
-Linked notes: [[00-Index]] · [[01-Repository-Audit-and-Feature-Mapping]] · [[02-System-and-Data-Architecture]] · [[03-API-Contracts-and-Risks]]
+Linked notes: [[00-Index]] · [[01-Repository-Audit-and-Feature-Mapping]] · [[02-System-and-Data-Architecture]] · [[03-API-Contracts-and-Risks]] · [[06-OCR-Benchmark-and-Student-Features]]

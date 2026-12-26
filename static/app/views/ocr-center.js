@@ -1,6 +1,7 @@
 /**
  * UED Calculate OCR Smart Center & Review Screen
- * Supports 5 screenshot types: timetable, examination, transcript, cpa summary, grade summary.
+ * Supports Auto-Detect + 5 screenshot types: timetable, examination, transcript, cpa summary, grade summary.
+ * Supports single-image editor AND multi-image batch queue (up to 6 screenshots).
  * NEVER automatically saves extracted OCR results without explicit user confirmation!
  */
 import {
@@ -12,6 +13,7 @@ import { mountImageEditor } from '../image-editor.js';
 import { attachCourseAutocomplete, esc, icon, renderIcons, semesterFullLabel, toast } from '../ui.js';
 
 const OCR_MODES = [
+    { id: 'auto', endpoint: '/api/ocr/auto', title: 'Tự động nhận diện', desc: 'Tự phân loại TKB, lịch thi, bảng điểm, CPA', ic: 'sparkles' },
     { id: 'timetable', endpoint: '/api/ocr/timetable', title: 'Thời khóa biểu', desc: 'Nhận diện thứ, tiết, tuần học rời rạc, phòng', ic: 'calendar-days' },
     { id: 'exam', endpoint: '/api/ocr/examination', title: 'Lịch thi', desc: 'Nhận diện ngày thi, giờ, phòng, SBD, hình thức', ic: 'file-clock' },
     { id: 'transcript', endpoint: '/api/ocr/transcript', title: 'Bảng điểm', desc: 'Nhận diện môn học, số TC, điểm hệ 10 / chữ', ic: 'graduation-cap' },
@@ -19,12 +21,24 @@ const OCR_MODES = [
     { id: 'grade_summary', endpoint: '/api/ocr/grade-summary', title: 'Điểm thành phần', desc: 'Nhận diện chuyên cần, BP, GK, CK học phần', ic: 'percent' },
 ];
 
+const SOURCE_MODES = [
+    { id: 'computer', label: 'Ảnh màn hình' },
+    { id: 'phone', label: 'Chụp điện thoại' },
+    { id: 'handwriting', label: 'Viết tay' },
+];
+
+function modeMetaById(id) {
+    return OCR_MODES.find((m) => m.id === id) || OCR_MODES[0];
+}
+
 export async function renderOcrCenter(container, navigate, params = {}) {
     const [semesters, profile] = await Promise.all([getAll('semesters'), getProfile()]);
     const currentSem = await getCurrentSemester();
 
     const state = {
-        mode: OCR_MODES.some((m) => m.id === params.type) ? params.type : 'timetable',
+        mode: OCR_MODES.some((m) => m.id === params.type) ? params.type : 'auto',
+        resolvedMode: OCR_MODES.some((m) => m.id === params.type && m.id !== 'auto') ? params.type : 'timetable',
+        sourceMode: 'computer', // computer | phone | handwriting (for transcript)
         step: 'pick', // pick | edit | loading | review
         rawFile: null,
         processedFile: null,
@@ -34,7 +48,13 @@ export async function renderOcrCenter(container, navigate, params = {}) {
         targetSemesterId: currentSem?.semesterId || (semesters[0]?.semesterId || ''),
         editedRows: [],
         editedSummary: null,
+        batchQueue: [], // [{ id, file, name, status: pending|scanning|ready|saved|error, result, resolvedMode, editedRows, editedSummary, targetSemesterId, error }]
+        activeQueueId: null,
     };
+
+    function activeEffectiveMode() {
+        return state.mode === 'auto' ? (state.resolvedMode || 'transcript') : state.mode;
+    }
 
     async function readAsDataUrl(file) {
         return new Promise((resolve) => {
@@ -45,20 +65,20 @@ export async function renderOcrCenter(container, navigate, params = {}) {
         });
     }
 
-    async function markDuplicates() {
-        const semId = state.targetSemesterId;
-        if (state.mode === 'timetable') {
+    async function markDuplicatesFor(modeKey, semId, rows) {
+        if (!Array.isArray(rows)) return;
+        if (modeKey === 'timetable') {
             const existing = (await getAll('timetables')).filter((t) => t.semesterId === semId);
             const keys = new Set(existing.map((t) => `${(t.courseCode || t.courseName || '').toLowerCase()}|${t.weekday}|${t.startTime}`));
-            state.editedRows.forEach((r) => {
+            rows.forEach((r) => {
                 const k = `${(r.ma_hp || r.ten_mon || '').toLowerCase()}|${r.thu || 2}|${r.start || ''}`;
                 r._duplicate = keys.has(k);
                 r._include = !r._duplicate;
             });
-        } else if (state.mode === 'exam') {
+        } else if (modeKey === 'exam') {
             const existing = (await getAll('examinations')).filter((e) => e.semesterId === semId);
             const keys = new Set(existing.map((e) => `${(e.courseCode || e.courseName || '').toLowerCase()}|${e.examDate}|${e.startTime}`));
-            state.editedRows.forEach((r) => {
+            rows.forEach((r) => {
                 let iso = r.iso_date || '';
                 if (!iso && r.ngay && /^\d{2}-\d{2}-\d{4}$/.test(r.ngay)) {
                     const [d, m, y] = r.ngay.split('-');
@@ -68,15 +88,50 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                 r._duplicate = keys.has(k);
                 r._include = !r._duplicate;
             });
-        } else if (state.mode === 'transcript') {
+        } else if (modeKey === 'transcript') {
             const existing = (await getAll('student_courses')).filter((c) => c.semesterId === semId);
             const keys = new Set(existing.map((c) => `${(c.courseCode || c.courseName || '').toLowerCase()}|${c.attemptNumber || 1}`));
-            state.editedRows.forEach((r) => {
+            rows.forEach((r) => {
                 const k = `${(r.ma_hp || (r.ten_mon || '')).toLowerCase()}|${Number(r.lan) || 1}`;
                 r._duplicate = keys.has(k);
                 r._include = !r._duplicate;
             });
         }
+    }
+
+    async function callOcrApi(file, requestedMode) {
+        const modeMeta = modeMetaById(requestedMode);
+        const fd = new FormData();
+        fd.append('file_anh', file);
+        fd.append('mode', requestedMode);
+        if (requestedMode === 'transcript') {
+            fd.append('source_mode', state.sourceMode || 'computer');
+        }
+        const res = await fetch(modeMeta.endpoint, { method: 'POST', body: fd });
+        const json = await res.json().catch(() => ({ success: false, error: `Lỗi máy chủ (${res.status})` }));
+        if (!res.ok || !json.success) {
+            throw new Error(json.error || 'Không thể xử lý ảnh OCR. Vui lòng thử ảnh rõ nét hơn.');
+        }
+        return json;
+    }
+
+    async function hydrateResult(json, requestedMode) {
+        const effMode = requestedMode === 'auto'
+            ? (['timetable', 'exam', 'transcript', 'cpa', 'grade_summary'].includes(json.detectedMode) ? json.detectedMode : (json.mode || 'transcript'))
+            : requestedMode;
+        const termObj = json.term || (json.meta && (json.meta.nam_hoc || json.meta.hoc_ky) ? { nam_hoc: json.meta.nam_hoc, hoc_ky: json.meta.hoc_ky } : null);
+        let targetSemId = state.targetSemesterId;
+        if (termObj && termObj.nam_hoc && termObj.hoc_ky) {
+            const matchSem = semesters.find((s) => s.academicYear === termObj.nam_hoc && s.semesterType === String(termObj.hoc_ky));
+            if (matchSem) targetSemId = matchSem.semesterId;
+        }
+        let editedRows = Array.isArray(json.rows) ? json.rows.map((r) => ({ ...r, _include: true })) : [];
+        if (effMode === 'transcript' && !editedRows.length && Array.isArray(json.data)) {
+            editedRows = json.data.map((r) => ({ ...r, _include: true }));
+        }
+        const editedSummary = json.summary ? { ...json.summary } : null;
+        await markDuplicatesFor(effMode, targetSemId, editedRows);
+        return { effMode, targetSemId, editedRows, editedSummary };
     }
 
     async function runOcr(processedFile, rawFile) {
@@ -86,32 +141,14 @@ export async function renderOcrCenter(container, navigate, params = {}) {
         state.error = '';
         paint();
 
-        const modeMeta = OCR_MODES.find((m) => m.id === state.mode) || OCR_MODES[0];
-        const fd = new FormData();
-        fd.append('file_anh', processedFile);
-        fd.append('mode', state.mode);
-
         try {
-            const res = await fetch(modeMeta.endpoint, { method: 'POST', body: fd });
-            const json = await res.json().catch(() => ({ success: false, error: `Lỗi máy chủ (${res.status})` }));
-            if (!res.ok || !json.success) {
-                throw new Error(json.error || 'Không thể xử lý ảnh OCR. Vui lòng thử ảnh rõ nét hơn.');
-            }
+            const json = await callOcrApi(processedFile, state.mode);
+            const h = await hydrateResult(json, state.mode);
             state.result = json;
-
-            // Pre-select semester if OCR confidently detected one
-            const termObj = json.term || (json.meta && (json.meta.nam_hoc || json.meta.hoc_ky) ? { nam_hoc: json.meta.nam_hoc, hoc_ky: json.meta.hoc_ky } : null);
-            if (termObj && termObj.nam_hoc && termObj.hoc_ky) {
-                const matchSem = semesters.find((s) => s.academicYear === termObj.nam_hoc && s.semesterType === String(termObj.hoc_ky));
-                if (matchSem) state.targetSemesterId = matchSem.semesterId;
-            }
-
-            state.editedRows = Array.isArray(json.rows) ? json.rows.map((r) => ({ ...r, _include: true })) : [];
-            if (state.mode === 'transcript' && !state.editedRows.length && Array.isArray(json.data)) {
-                state.editedRows = json.data.map((r) => ({ ...r, _include: true }));
-            }
-            state.editedSummary = json.summary ? { ...json.summary } : null;
-            await markDuplicates();
+            state.resolvedMode = h.effMode;
+            state.targetSemesterId = h.targetSemId;
+            state.editedRows = h.editedRows;
+            state.editedSummary = h.editedSummary;
             state.step = 'review';
             paint();
         } catch (err) {
@@ -122,7 +159,78 @@ export async function renderOcrCenter(container, navigate, params = {}) {
         }
     }
 
+    async function runBatchQueue(files) {
+        const list = Array.from(files).slice(0, 6);
+        if (files.length > 6) {
+            toast('Tối đa 6 ảnh mỗi lô — đang xử lý 6 ảnh đầu tiên.', 'warning');
+        }
+        state.batchQueue = list.map((f) => ({
+            id: uid('bq'),
+            file: f,
+            name: f.name,
+            status: 'pending',
+            result: null,
+            resolvedMode: state.mode,
+            editedRows: [],
+            editedSummary: null,
+            targetSemesterId: state.targetSemesterId,
+            error: '',
+        }));
+        state.activeQueueId = null;
+        state.step = 'pick';
+        paint();
+
+        for (const item of state.batchQueue) {
+            item.status = 'scanning';
+            paint();
+            try {
+                const json = await callOcrApi(item.file, state.mode);
+                const h = await hydrateResult(json, state.mode);
+                item.result = json;
+                item.resolvedMode = h.effMode;
+                item.editedRows = h.editedRows;
+                item.editedSummary = h.editedSummary;
+                item.targetSemesterId = h.targetSemId;
+                item.status = 'ready';
+                if (!state.activeQueueId) {
+                    loadQueueItemToReview(item);
+                }
+            } catch (err) {
+                item.status = 'error';
+                item.error = err.message || 'Lỗi OCR';
+            }
+            paint();
+        }
+        const readyCnt = state.batchQueue.filter((q) => q.status === 'ready').length;
+        if (readyCnt > 0) {
+            toast(`Đã quét xong ${readyCnt}/${state.batchQueue.length} ảnh. Hãy duyệt & xác nhận từng ảnh trước khi lưu.`, 'success');
+        }
+    }
+
+    function loadQueueItemToReview(item) {
+        state.activeQueueId = item.id;
+        state.rawFile = item.file;
+        state.processedFile = item.file;
+        state.result = item.result;
+        state.resolvedMode = item.resolvedMode;
+        state.editedRows = item.editedRows;
+        state.editedSummary = item.editedSummary;
+        state.targetSemesterId = item.targetSemesterId;
+        state.step = 'review';
+    }
+
+    function syncBackToActiveQueue() {
+        if (!state.activeQueueId) return;
+        const item = state.batchQueue.find((q) => q.id === state.activeQueueId);
+        if (!item) return;
+        item.editedRows = state.editedRows;
+        item.editedSummary = state.editedSummary;
+        item.targetSemesterId = state.targetSemesterId;
+        item.resolvedMode = state.resolvedMode;
+    }
+
     async function saveConfirmed() {
+        const effMode = activeEffectiveMode();
         const semList = await getAll('semesters');
         let sem = semList.find((s) => s.semesterId === state.targetSemesterId);
         if (!sem) {
@@ -132,7 +240,7 @@ export async function renderOcrCenter(container, navigate, params = {}) {
         const origDataUrl = state.keepImage && state.rawFile ? await readAsDataUrl(state.rawFile) : null;
         let savedCount = 0;
 
-        if (state.mode === 'timetable') {
+        if (effMode === 'timetable') {
             const existing = (await getAll('timetables')).filter((t) => t.semesterId === sem.semesterId);
             const dupKeys = new Set(existing.map((t) => `${t.courseCode || t.courseName}|${t.weekday}|${t.startTime}`));
             const palette = ['#E8F0FF', '#EEE8FF', '#FEF5DC', '#FDE8EA', '#DCF4EE', '#E6F4FE'];
@@ -171,7 +279,7 @@ export async function renderOcrCenter(container, navigate, params = {}) {
             }
             await bulkPut('timetables', toAdd);
             savedCount = toAdd.length;
-        } else if (state.mode === 'exam') {
+        } else if (effMode === 'exam') {
             const existing = (await getAll('examinations')).filter((e) => e.semesterId === sem.semesterId);
             const dupKeys = new Set(existing.map((e) => `${e.courseCode || e.courseName}|${e.examDate}|${e.startTime}`));
             const toAdd = [];
@@ -204,7 +312,7 @@ export async function renderOcrCenter(container, navigate, params = {}) {
             });
             await bulkPut('examinations', toAdd);
             savedCount = toAdd.length;
-        } else if (state.mode === 'transcript') {
+        } else if (effMode === 'transcript') {
             const rule = ruleForCohort(profile?.cohort);
             const existing = (await getAll('student_courses')).filter((c) => c.semesterId === sem.semesterId);
             const dupKeys = new Set(existing.map((c) => `${c.courseCode || c.courseName.toLowerCase()}|${c.attemptNumber || 1}`));
@@ -244,7 +352,7 @@ export async function renderOcrCenter(container, navigate, params = {}) {
             });
             await bulkPut('student_courses', toAdd);
             savedCount = toAdd.length;
-        } else if (state.mode === 'cpa') {
+        } else if (effMode === 'cpa') {
             const p = await getProfile();
             p.summarySnapshot = {
                 ...state.editedSummary,
@@ -253,7 +361,7 @@ export async function renderOcrCenter(container, navigate, params = {}) {
             };
             await putItem('student_profile', p);
             savedCount = 1;
-        } else if (state.mode === 'grade_summary') {
+        } else if (effMode === 'grade_summary') {
             const rule = ruleForCohort(profile?.cohort);
             const sum = state.editedSummary || {};
             const s10 = sum.diem_10 !== null && sum.diem_10 !== undefined && sum.diem_10 !== '' ? Number(sum.diem_10) : null;
@@ -282,42 +390,107 @@ export async function renderOcrCenter(container, navigate, params = {}) {
         // Save OCR job audit log (original image retained ONLY if user opted in)
         await putItem('ocr_jobs', {
             ocrJobId: uid('ocr'),
-            imageType: state.mode,
+            imageType: effMode,
             originalImage: origDataUrl,
             processingStatus: 'confirmed',
-            extractedData: state.mode === 'cpa' || state.mode === 'grade_summary' ? state.editedSummary : activeRows,
-            confidence: state.result?.confidence || 0,
+            extractedData: effMode === 'cpa' || effMode === 'grade_summary' ? state.editedSummary : activeRows,
+            confidence: state.result?.confidence || state.result?.detectionConfidence || 0,
             semesterId: sem.semesterId,
         });
 
         toast(`Đã xác nhận và lưu ${savedCount} bản ghi vào ${semesterFullLabel(sem)}!`, 'success');
-        if (state.mode === 'timetable') navigate('timetable');
-        else if (state.mode === 'exam') navigate('exams');
+
+        // If working inside a batch queue, advance to the next unconfirmed item instead of leaving!
+        if (state.activeQueueId && state.batchQueue.length > 1) {
+            const curItem = state.batchQueue.find((q) => q.id === state.activeQueueId);
+            if (curItem) curItem.status = 'saved';
+            const next = state.batchQueue.find((q) => q.status === 'ready');
+            if (next) {
+                loadQueueItemToReview(next);
+                paint();
+                return;
+            }
+            const stillPending = state.batchQueue.some((q) => q.status === 'pending' || q.status === 'scanning');
+            if (stillPending) {
+                state.step = 'pick';
+                paint();
+                return;
+            }
+            state.batchQueue = [];
+            state.activeQueueId = null;
+        }
+
+        if (effMode === 'timetable') navigate('timetable');
+        else if (effMode === 'exam') navigate('exams');
         else navigate('grades');
     }
 
+    function renderBatchStrip() {
+        if (!state.batchQueue.length) return '';
+        const statusMap = {
+            pending: ['Chờ quét', 'badge-muted'],
+            scanning: ['Đang quét...', 'badge-blue'],
+            ready: ['Chờ xác nhận', 'badge-orange'],
+            saved: ['Đã lưu', 'badge-green'],
+            error: ['Lỗi', 'badge-red'],
+        };
+        return `
+            <div class="card" style="margin-bottom:14px;padding:12px 14px;">
+                <div class="row-between" style="margin-bottom:8px;">
+                    <div class="small fw-800">${icon('layers')} Hàng đợi quét nhiều ảnh (${state.batchQueue.filter((q) => q.status === 'saved').length}/${state.batchQueue.length} đã lưu)</div>
+                    <button class="btn btn-outline btn-sm" id="btnClearBatch">Đóng hàng đợi</button>
+                </div>
+                <div class="batch-strip">
+                    ${state.batchQueue.map((q) => {
+                        const [lbl, cls] = statusMap[q.status] || statusMap.pending;
+                        const active = q.id === state.activeQueueId;
+                        return `
+                            <button type="button" class="batch-chip ${active ? 'active' : ''}" data-bq="${esc(q.id)}" ${q.status === 'ready' || q.status === 'saved' ? '' : 'disabled'}>
+                                <span class="xs fw-700" style="max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(q.name)}</span>
+                                <span class="badge ${cls}" style="font-size:10px;">${lbl}</span>
+                            </button>
+                        `;
+                    }).join('')}
+                </div>
+            </div>
+        `;
+    }
+
     function paint() {
-        const modeObj = OCR_MODES.find((m) => m.id === state.mode) || OCR_MODES[0];
+        const modeObj = modeMetaById(state.mode);
+        const effMode = activeEffectiveMode();
+        const effObj = modeMetaById(effMode);
+
         container.innerHTML = `
             <section class="hero-blue">
                 <div class="hero-meta">Nhận diện ảnh chụp màn hình cổng thông tin sinh viên UED</div>
                 <h1 class="hero-title">Trung tâm OCR thông minh</h1>
-                <div class="small" style="opacity:0.9;margin-top:6px;">Chọn loại ảnh → Cắt / chỉnh sáng → Kiểm tra &amp; xác nhận trước khi lưu. Ứng dụng <strong>không bao giờ</strong> tự lưu dữ liệu chưa được kiểm tra.</div>
+                <div class="small" style="opacity:0.9;margin-top:6px;">Hỗ trợ <strong>tự động nhận diện</strong> &amp; <strong>quét nhiều ảnh cùng lúc</strong> (tối đa 6 ảnh). Ứng dụng <strong>không bao giờ</strong> tự lưu dữ liệu chưa xác nhận.</div>
             </section>
 
-            <!-- 5 Mode Cards -->
-            <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:16px;">
+            <!-- Auto + 5 Mode Cards -->
+            <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:14px;">
                 ${OCR_MODES.map((m) => `
                     <button class="kpi-card" data-mode="${m.id}" style="text-align:left;border:${state.mode === m.id ? '2px solid var(--blue)' : '1px solid var(--border)'};background:${state.mode === m.id ? 'var(--blue-light)' : 'var(--card)'};">
                         <div class="row" style="gap:8px;margin-bottom:4px;">
                             <span class="quick-icon ${state.mode === m.id ? 'yellow' : ''}" style="width:30px;height:30px;">${icon(m.ic)}</span>
-                            <strong style="font-size:13.5px;">${esc(m.title)}</strong>
+                            <strong style="font-size:13px;">${esc(m.title)}</strong>
                         </div>
                         <div class="xs muted">${esc(m.desc)}</div>
                     </button>
                 `).join('')}
             </div>
 
+            ${state.mode === 'transcript' ? `
+                <div class="row" style="gap:8px;margin-bottom:12px;">
+                    <span class="xs muted fw-700">Nguồn ảnh bảng điểm:</span>
+                    ${SOURCE_MODES.map((sm) => `
+                        <button type="button" class="chip ${state.sourceMode === sm.id ? 'active' : ''}" data-src-mode="${sm.id}">${esc(sm.label)}</button>
+                    `).join('')}
+                </div>
+            ` : ''}
+
+            ${renderBatchStrip()}
             ${state.error ? `<div class="error-strip" style="margin-bottom:14px;">${icon('alert-circle')} ${esc(state.error)}</div>` : ''}
 
             <div id="ocrStage"></div>
@@ -327,9 +500,37 @@ export async function renderOcrCenter(container, navigate, params = {}) {
         container.querySelectorAll('[data-mode]').forEach((btn) => {
             btn.onclick = () => {
                 state.mode = btn.dataset.mode;
+                if (state.mode !== 'auto') state.resolvedMode = state.mode;
                 state.step = 'pick';
                 state.error = '';
+                state.batchQueue = [];
+                state.activeQueueId = null;
                 paint();
+            };
+        });
+        container.querySelectorAll('[data-src-mode]').forEach((btn) => {
+            btn.onclick = () => {
+                state.sourceMode = btn.dataset.srcMode;
+                paint();
+            };
+        });
+        const btnClearB = container.querySelector('#btnClearBatch');
+        if (btnClearB) {
+            btnClearB.onclick = () => {
+                state.batchQueue = [];
+                state.activeQueueId = null;
+                state.step = 'pick';
+                paint();
+            };
+        }
+        container.querySelectorAll('[data-bq]').forEach((btn) => {
+            btn.onclick = () => {
+                syncBackToActiveQueue();
+                const found = state.batchQueue.find((q) => q.id === btn.dataset.bq);
+                if (found && (found.status === 'ready' || found.status === 'saved')) {
+                    loadQueueItemToReview(found);
+                    paint();
+                }
             };
         });
 
@@ -341,9 +542,9 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                     <div class="dropzone" id="ocrDrop">
                         <div class="quick-icon" style="width:52px;height:52px;margin:0 auto 10px;">${icon('upload-cloud')}</div>
                         <div class="fw-800" style="font-size:16px;">Tải ảnh ${esc(modeObj.title)} lên để quét OCR</div>
-                        <div class="small muted" style="margin:6px 0 14px;">Hỗ trợ JPG, JPEG, PNG, WebP, HEIC (từ iPhone). Kéo thả ảnh vào đây trên máy tính.</div>
+                        <div class="small muted" style="margin:6px 0 14px;">Chọn <strong>1 ảnh</strong> để mở trình cắt &amp; chỉnh sáng, hoặc chọn <strong>2–6 ảnh</strong> để quét hàng loạt theo lô. Hỗ trợ JPG, PNG, WebP, HEIC.</div>
                         <div class="row" style="justify-content:center;">
-                            <label class="btn btn-primary">${icon('image')} Chọn từ thư viện<input type="file" id="fileGallery" accept="image/*" hidden /></label>
+                            <label class="btn btn-primary">${icon('image')} Chọn 1 hoặc nhiều ảnh<input type="file" id="fileGallery" accept="image/*" multiple hidden /></label>
                             <label class="btn btn-yellow">${icon('camera')} Chụp bằng camera<input type="file" id="fileCamera" accept="image/*" capture="environment" hidden /></label>
                         </div>
                     </div>
@@ -355,21 +556,28 @@ export async function renderOcrCenter(container, navigate, params = {}) {
             `;
             renderIcons(stage);
 
-            const handleFile = (f) => {
-                if (!f) return;
-                state.rawFile = f;
-                state.step = 'edit';
-                paint();
+            const handleFiles = (fileList) => {
+                const files = Array.from(fileList || []).filter(Boolean);
+                if (!files.length) return;
+                if (files.length === 1) {
+                    state.batchQueue = [];
+                    state.activeQueueId = null;
+                    state.rawFile = files[0];
+                    state.step = 'edit';
+                    paint();
+                } else {
+                    runBatchQueue(files);
+                }
             };
-            stage.querySelector('#fileGallery').onchange = (e) => handleFile(e.target.files?.[0]);
-            stage.querySelector('#fileCamera').onchange = (e) => handleFile(e.target.files?.[0]);
+            stage.querySelector('#fileGallery').onchange = (e) => handleFiles(e.target.files);
+            stage.querySelector('#fileCamera').onchange = (e) => handleFiles(e.target.files);
             const dz = stage.querySelector('#ocrDrop');
             dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('drag'); };
             dz.ondragleave = () => dz.classList.remove('drag');
             dz.ondrop = (e) => {
                 e.preventDefault();
                 dz.classList.remove('drag');
-                handleFile(e.dataTransfer.files?.[0]);
+                handleFiles(e.dataTransfer.files);
             };
 
             // Render OCR Scan History (ocr_jobs)
@@ -379,7 +587,7 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                 const histEl = document.createElement('div');
                 histEl.className = 'card';
                 histEl.style.marginTop = '16px';
-                const modeLabel = (id) => (OCR_MODES.find((m) => m.id === id) || {}).title || id;
+                const modeLabel = (id) => modeMetaById(id).title || id;
                 histEl.innerHTML = `
                     <div class="card-title"><span>Lịch sử quét OCR gần đây (${jobs.length})</span></div>
                     <div class="stack" style="gap:8px;">
@@ -436,12 +644,22 @@ export async function renderOcrCenter(container, navigate, params = {}) {
         // Step: review
         const warnings = state.result?.warnings || [];
         const semOptions = semesters.map((s) => `<option value="${esc(s.semesterId)}" ${s.semesterId === state.targetSemesterId ? 'selected' : ''}>${esc(semesterFullLabel(s))}</option>`).join('');
+        const autoBanner = state.result?.autoDetected
+            ? `<div class="ok-strip">${icon('sparkles')}<span>Đã tự nhận diện: <strong>${esc(effObj.title)}</strong> (${state.result.detectionConfidence || 0}%) — ${esc(state.result.detectionReason || '')}</span></div>`
+            : '';
+        const mismatchMeta = state.result?.modeMismatch ? modeMetaById(state.result.detectedMode) : null;
+        const mismatchBanner = mismatchMeta
+            ? `<div class="warn-strip row-between" style="flex-wrap:wrap;gap:8px;">
+                <span class="row" style="gap:6px;">${icon('alert-triangle')} Ảnh này có vẻ là <strong>${esc(mismatchMeta.title)}</strong> (${state.result.detectionConfidence || 0}%).</span>
+                <button type="button" class="btn btn-soft btn-sm" id="btnSwitchDetected">Chuyển sang ${esc(mismatchMeta.title)} &amp; Quét lại</button>
+              </div>`
+            : '';
 
         stage.innerHTML = `
             <div class="card stack">
                 <div class="row-between">
                     <div>
-                        <h3 style="margin:0;">Xem &amp; chỉnh sửa kết quả OCR (${esc(modeObj.title)})</h3>
+                        <h3 style="margin:0;">Xem &amp; chỉnh sửa kết quả OCR (${esc(effObj.title)})</h3>
                         <div class="xs muted">Engine: ${esc(state.result?.engine || 'rapidocr-onnx')} · Hãy kiểm tra các ô tô vàng trước khi nhấn Xác nhận &amp; Lưu.</div>
                     </div>
                     <div class="row">
@@ -450,6 +668,8 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                     </div>
                 </div>
 
+                ${autoBanner}
+                ${mismatchBanner}
                 ${warnings.map((w) => `<div class="warn-strip">${icon('alert-triangle')}<span>${esc(w)}</span></div>`).join('')}
 
                 <div class="form-grid" style="align-items:end;">
@@ -473,9 +693,18 @@ export async function renderOcrCenter(container, navigate, params = {}) {
         `;
         renderIcons(stage);
 
+        const btnSwitch = stage.querySelector('#btnSwitchDetected');
+        if (btnSwitch && mismatchMeta) {
+            btnSwitch.onclick = () => {
+                state.mode = mismatchMeta.id;
+                state.resolvedMode = mismatchMeta.id;
+                runOcr(state.processedFile || state.rawFile, state.rawFile);
+            };
+        }
         stage.querySelector('#ocrTargetSem').onchange = async (e) => {
             state.targetSemesterId = e.target.value;
-            await markDuplicates();
+            await markDuplicatesFor(effMode, state.targetSemesterId, state.editedRows);
+            syncBackToActiveQueue();
             paint();
         };
         stage.querySelector('#chkKeepImg').onchange = (e) => { state.keepImage = e.target.checked; };
@@ -486,7 +715,7 @@ export async function renderOcrCenter(container, navigate, params = {}) {
 
         const body = stage.querySelector('#ocrReviewBody');
 
-        if (state.mode === 'cpa') {
+        if (effMode === 'cpa') {
             const s = state.editedSummary || {};
             body.innerHTML = `
                 <div class="form-grid">
@@ -495,7 +724,10 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                     <div class="field"><label>CPA tích lũy (hệ 10)</label><input class="input tabular" data-sk="cpa_10" type="number" step="0.01" min="0" max="10" value="${esc(s.cpa_10 ?? '')}" /></div>
                     <div class="field"><label>GPA học kỳ (hệ 10)</label><input class="input tabular" data-sk="gpa_10" type="number" step="0.01" min="0" max="10" value="${esc(s.gpa_10 ?? '')}" /></div>
                     <div class="field"><label>Tín chỉ tích lũy</label><input class="input tabular" data-sk="accumulated_credits" type="number" min="0" value="${esc(s.accumulated_credits ?? '')}" /></div>
+                    <div class="field"><label>Tín chỉ đăng ký HK</label><input class="input tabular" data-sk="registered_credits" type="number" min="0" value="${esc(s.registered_credits ?? '')}" /></div>
                     <div class="field"><label>Tín chỉ nợ / không đạt</label><input class="input tabular" data-sk="failed_credits" type="number" min="0" value="${esc(s.failed_credits ?? '')}" /></div>
+                    <div class="field"><label>Điểm rèn luyện HK</label><input class="input tabular" data-sk="drl_semester" type="number" min="0" max="100" value="${esc(s.drl_semester ?? '')}" /></div>
+                    <div class="field"><label>ĐRL tích lũy</label><input class="input tabular" data-sk="drl_cumulative" type="number" min="0" max="100" value="${esc(s.drl_cumulative ?? '')}" /></div>
                     <div class="field"><label>Xếp loại học lực</label><input class="input" data-sk="classification" value="${esc(s.classification ?? '')}" placeholder="Xuất sắc / Giỏi / Khá..." /></div>
                 </div>
             `;
@@ -503,12 +735,13 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                 inp.oninput = () => {
                     state.editedSummary = state.editedSummary || {};
                     state.editedSummary[inp.dataset.sk] = inp.type === 'number' ? (inp.value === '' ? null : Number(inp.value)) : inp.value;
+                    syncBackToActiveQueue();
                 };
             });
             return;
         }
 
-        if (state.mode === 'grade_summary') {
+        if (effMode === 'grade_summary') {
             const s = state.editedSummary || {};
             body.innerHTML = `
                 <div class="form-grid">
@@ -526,6 +759,7 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                 inp.oninput = () => {
                     state.editedSummary = state.editedSummary || {};
                     state.editedSummary[inp.dataset.sk] = inp.type === 'number' ? (inp.value === '' ? null : Number(inp.value)) : inp.value;
+                    syncBackToActiveQueue();
                 };
             });
             attachCourseAutocomplete(body.querySelector('#gsCourseName'), (picked) => {
@@ -535,6 +769,7 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                 body.querySelector('#gsCourseName').value = picked.ten_mon;
                 body.querySelector('[data-sk="ma_hp"]').value = picked.ma_hp || '';
                 body.querySelector('[data-sk="tin_chi"]').value = picked.tin_chi || 3;
+                syncBackToActiveQueue();
             });
             return;
         }
@@ -562,7 +797,7 @@ export async function renderOcrCenter(container, navigate, params = {}) {
             </div>
         `;
 
-        if (state.mode === 'timetable') {
+        if (effMode === 'timetable') {
             body.innerHTML = toolbarHtml + `
                 <div class="table-wrap">
                     <table class="data-table">
@@ -585,7 +820,7 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                     </table>
                 </div>
             `;
-        } else if (state.mode === 'exam') {
+        } else if (effMode === 'exam') {
             body.innerHTML = toolbarHtml + `
                 <div class="table-wrap">
                     <table class="data-table">
@@ -636,13 +871,14 @@ export async function renderOcrCenter(container, navigate, params = {}) {
         renderIcons(body);
 
         const btnAll = body.querySelector('#btnOcrSelectAll');
-        if (btnAll) btnAll.onclick = () => { state.editedRows.forEach((r) => { r._include = true; }); paint(); };
+        if (btnAll) btnAll.onclick = () => { state.editedRows.forEach((r) => { r._include = true; }); syncBackToActiveQueue(); paint(); };
         const btnSkip = body.querySelector('#btnOcrSkipDups');
-        if (btnSkip) btnSkip.onclick = () => { state.editedRows.forEach((r) => { r._include = !r._duplicate; }); paint(); };
+        if (btnSkip) btnSkip.onclick = () => { state.editedRows.forEach((r) => { r._include = !r._duplicate; }); syncBackToActiveQueue(); paint(); };
         body.querySelectorAll('[data-inc]').forEach((chk) => {
             chk.onchange = () => {
                 const row = state.editedRows[Number(chk.dataset.inc)];
                 if (row) row._include = chk.checked;
+                syncBackToActiveQueue();
             };
         });
         body.querySelectorAll('input[data-f="ten_mon"]').forEach((inp) => {
@@ -658,6 +894,7 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                 if (codeInp && picked.ma_hp) codeInp.value = picked.ma_hp;
                 const crInp = body.querySelector(`input[data-i="${idx}"][data-f="tin_chi"]`);
                 if (crInp && picked.tin_chi) crInp.value = picked.tin_chi;
+                syncBackToActiveQueue();
             });
         });
 
@@ -676,11 +913,13 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                 } else {
                     row[f] = inp.value;
                 }
+                syncBackToActiveQueue();
             };
         });
         body.querySelectorAll('[data-del]').forEach((btn) => {
             btn.onclick = () => {
                 state.editedRows.splice(Number(btn.dataset.del), 1);
+                syncBackToActiveQueue();
                 paint();
             };
         });

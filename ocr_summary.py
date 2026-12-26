@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""OCR parsers for GPA/CPA summary screenshots and course component scores.
+"""OCR parsers for GPA/CPA summary screenshots, component scores, and auto-detection.
 
 IMPORTANT:
 - A summary screenshot (only GPA/CPA/credits totals) NEVER fabricates course rows.
@@ -8,8 +8,27 @@ IMPORTANT:
 from __future__ import annotations
 
 import re
+import unicodedata
 
 from utils import normalize
+
+
+def _fold_keep_punct(text: str) -> str:
+    """Fold Unicode (including Latin Extended marks emitted by RapidOCR like ü, ä, ō, ë)
+    to plain lowercase ASCII letters while keeping digits and punctuation (.,-:+) intact.
+    """
+    raw = str(text or "")
+    # Map common stroked/non-decomposing Latin characters produced by RapidOCR
+    raw = (
+        raw.replace("đ", "d").replace("Đ", "D")
+        .replace("ō", "o").replace("Ō", "O")
+        .replace("ø", "o").replace("Ø", "O")
+        .replace("ł", "l").replace("Ł", "L")
+        .replace("ı", "i")
+    )
+    nfd = unicodedata.normalize("NFD", raw)
+    stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+    return stripped.lower()
 
 
 def _num_from(text: str) -> float | None:
@@ -24,9 +43,15 @@ def _num_from(text: str) -> float | None:
         return None
 
 
-def _term_from_text(folded: str) -> dict | None:
-    hk = re.search(r"h\w{0,3}c\s*k[yi]\w*\s*[:\-]?\s*(he|\d)", folded)
-    nam = re.search(r"n\w{0,3}m\s*h\w{0,3}c\s*[:\-]?\s*(20\d{2})\s*[-–]?\s*(20\d{2})", folded)
+def _term_from_text(text: str) -> dict | None:
+    raw = _fold_keep_punct(text)
+    hk = re.search(r"h\w{0,3}c\s*k[yi]\w*\s*[:\-]?\s*(he|\d)", raw)
+    nam = re.search(r"n\w{0,3}m\s*[hb]\w{0,3}c\s*[:\-]?\s*(20\d{2})\s*[-–]?\s*(20\d{2})", raw)
+    if hk and not nam:
+        # Strict same-line/header fallback when year label was garbled by OCR (e.g. "Nm boc:")
+        nam_fb = re.search(r"\b(20\d{2})\s*[-–]\s*(20\d{2})\b", raw)
+        if nam_fb:
+            nam = nam_fb
     if not hk and not nam:
         return None
     hoc_ky = None
@@ -58,10 +83,33 @@ def _extract_classification(folded: str) -> str | None:
     return None
 
 
+def _avg_conf(words) -> int:
+    confs = []
+    for w in words or []:
+        c = w.get("conf")
+        if c is None:
+            continue
+        try:
+            f = float(c)
+            confs.append(f * 100 if f <= 1 else f)
+        except (TypeError, ValueError):
+            pass
+    return int(round(sum(confs) / len(confs))) if confs else 74
+
+
+# OCR-tolerant Vietnamese portal keyword patterns (handles RapidOCR typos like "tlic Ilty", "tin dli", "h4 4")
+_TC = r"(?:tc|(?:tin|t[i1]n)\s*(?:chi|cli|dli|ch))"
+_TL = r"(?:tich|tlic|tlch)\s*(?:luy|liy|ly|ilty|lu)"
+_TB = r"(?:tb|trung\s*[bh]inh)"
+_HE4 = r"(?:he\s*4|h[4e]\s*4|h\s*4|\(4\))"
+_HE10 = r"(?:he\s*10|h[4e]\s*10|h\s*10|\(10\))"
+_DRL = r"(?:diem|prem|ciem|p[rl]em|d[rl]em)?\s*r[e3]n\s*luy[e3]n"
+
+
 def parse_cpa_summary(words, lines=None) -> dict:
     """Parse GPA/CPA summary values from UED student portal screenshots.
 
-    Returns { kind: 'summary', fields: {...}, term, warnings, needs_confirmation }.
+    Returns { kind: 'summary', fields: {...}, summary: {...}, term, warnings, needs_confirmation }.
     NEVER generates fake individual course rows.
     """
     if lines is None:
@@ -69,13 +117,10 @@ def parse_cpa_summary(words, lines=None) -> dict:
         lines = [raw_text]
     joined = "\n".join(str(ln or "") for ln in lines)
     folded = normalize(joined)
-    # Keep raw digits with dots/commas by working on lowercase diacritic-stripped lines
-    from utils import no_accent_vietnamese
-    raw_lines = [no_accent_vietnamese(str(ln or "")).lower() for ln in lines]
+    raw_lines = [_fold_keep_punct(ln) for ln in lines]
     raw_blob = "\n".join(raw_lines)
 
-    confs = [float(w["conf"]) * (100 if float(w["conf"]) <= 1 else 1) for w in (words or []) if w.get("conf") is not None]
-    base_conf = int(round(sum(confs) / len(confs))) if confs else 74
+    base_conf = _avg_conf(words)
 
     def find_value(patterns, min_v=0.0, max_v=10.0, is_int=False):
         for pat in patterns:
@@ -87,46 +132,67 @@ def parse_cpa_summary(words, lines=None) -> dict:
                         return int(round(v)) if is_int else round(v, 2)
         return None
 
+    # Semester GPA (4-scale and 10-scale) — require decimal point to avoid grabbing scale labels "4"/"10"
     gpa_4 = find_value([
-        r"(?:tb|trung binh)\s*(?:hoc ky|hk|chung hoc ky)\s*(?:he\s*4|\(4\))?[^\d]{0,16}([0-3][.,]\d{1,2}|4[.,]0{1,2})",
+        rf"{_TB}\s*(?:hoc ky|hk|chung hoc ky)\s*{_HE4}?\s*[:=]?\s*([0-3][.,]\d{{1,2}}|4[.,]0{{1,2}})",
+        rf"{_TB}\s*(?:hoc ky|hk)[^\n]{{0,18}}?{_HE4}\s*[:=]?\s*([0-3][.,]\d{{1,2}}|4[.,]0{{1,2}})",
         r"gpa\s*(?:hoc ky|hk)?[^\d]{0,12}([0-3][.,]\d{1,2}|4[.,]0{1,2})",
     ], 0.0, 4.0)
-    cpa_4 = find_value([
-        r"(?:tb|trung binh)\s*tich luy\s*(?:he\s*4|\(4\))?[^\d]{0,16}([0-3][.,]\d{1,2}|4[.,]0{1,2})",
-        r"cpa[^\d]{0,12}([0-3][.,]\d{1,2}|4[.,]0{1,2})",
-    ], 0.0, 4.0)
+
     gpa_10 = find_value([
-        r"(?:tb|trung binh)\s*(?:hoc ky|hk|chung hoc ky)\s*(?:he\s*10|\(10\))?[^\d]{0,16}(\d{1,2}[.,]\d{1,2})",
+        rf"{_TB}\s*(?:hoc ky|hk|chung hoc ky)\s*{_HE10}\s*[:=]?\s*(\d{{1,2}}[.,]\d{{1,2}})",
+        rf"{_TB}\s*(?:hoc ky|hk)[^\n]{{0,14}}?{_HE10}\s*[:=]?\s*(\d{{1,2}}[.,]\d{{1,2}})",
+        rf"{_TB}\s*(?:hoc ky|hk)\s*[:=]?\s*(\d{{1,2}}[.,]\d{{1,2}})",
     ], 0.0, 10.0)
-    # Prevent mistaking a 4-scale value for 10-scale when same line matches
     if gpa_10 is not None and gpa_4 is not None and abs(gpa_10 - gpa_4) < 0.001:
         gpa_10 = find_value([
-            r"(?:tb|trung binh)\s*(?:hoc ky|hk)[^\d]{0,12}\d[.,]\d{1,2}[^\d]{1,10}(\d{1,2}[.,]\d{1,2})",
-            r"he\s*10[^\d]{0,12}(\d{1,2}[.,]\d{1,2})",
+            rf"{_TB}\s*(?:hoc ky|hk)[^\n]{{0,16}}?{_HE10}\s*[:=]?\s*([4-9][.,]\d{{1,2}}|10[.,]0{{1,2}})",
+            rf"{_HE10}\s*[:=]?\s*([4-9][.,]\d{{1,2}}|10[.,]0{{1,2}})",
         ], 4.01, 10.0)
 
+    # Cumulative CPA (4-scale and 10-scale)
+    cpa_4 = find_value([
+        rf"{_TB}\s*{_TL}\s*{_HE4}\s*[:=]?\s*([0-3][.,]\d{{1,2}}|4[.,]0{{1,2}})",
+        rf"{_TB}\s*{_TL}[^\n]{{0,18}}?{_HE4}\s*[:=]?\s*([0-3][.,]\d{{1,2}}|4[.,]0{{1,2}})",
+        r"cpa[^\d]{0,12}([0-3][.,]\d{1,2}|4[.,]0{1,2})",
+    ], 0.0, 4.0)
+
     cpa_10 = find_value([
-        r"(?:tb|trung binh)\s*tich luy\s*(?:he\s*10|\(10\))?[^\d]{0,16}(\d{1,2}[.,]\d{1,2})",
+        rf"{_TB}\s*{_TL}\s*{_HE10}\s*[:=]?\s*(\d{{1,2}}[.,]\d{{1,2}})",
+        rf"{_TB}\s*{_TL}[^\n]{{0,14}}?{_HE10}\s*[:=]?\s*(\d{{1,2}}[.,]\d{{1,2}})",
+        rf"{_TB}\s*{_TL}\s*[:=]?\s*(\d{{1,2}}[.,]\d{{1,2}})",
     ], 0.0, 10.0)
     if cpa_10 is not None and cpa_4 is not None and abs(cpa_10 - cpa_4) < 0.001:
         cpa_10 = find_value([
-            r"(?:tb|trung binh)\s*tich luy[^\d]{0,12}\d[.,]\d{1,2}[^\d]{1,10}(\d{1,2}[.,]\d{1,2})",
+            rf"{_TB}\s*{_TL}[^\n]{{0,16}}?{_HE10}\s*[:=]?\s*([4-9][.,]\d{{1,2}}|10[.,]0{{1,2}})",
         ], 4.01, 10.0)
 
+    # Credits (supports "5ō tin chi tich lüy 74", "s0 tin dli tich liy 13", "Tong so tin chi hoc ky 22.00")
     accumulated_credits = find_value([
-        r"(?:so\s*)?(?:tin chi|tc)\s*(?:tich luy|da dat|dat)[^\d]{0,16}(\d{1,3})",
-        r"tong\s*(?:so\s*)?(?:tc|tin chi)\s*tich luy[^\d]{0,16}(\d{1,3})",
+        rf"(?:[s5][o0a]\s*)?{_TC}\s*{_TL}[^\d]{{0,16}}(\d{{1,3}})",
+        rf"tong\s*(?:[s5][o0a]\s*)?{_TC}\s*{_TL}[^\d]{{0,16}}(\d{{1,3}})",
     ], 0, 260, is_int=True)
+
     registered_credits = find_value([
-        r"(?:so\s*)?(?:tin chi|tc)\s*(?:dang ky|hoc ky|dk)[^\d]{0,16}(\d{1,3})",
+        rf"(?:[s5][o0a]\s*)?{_TC}\s*(?:dang ky|hoc ky|dk)[^\d]{{0,16}}(\d{{1,3}}(?:[.,]00)?)",
+        rf"tong\s*(?:[s5][o0a]\s*)?{_TC}\s*(?:dang ky|hoc ky|dk)[^\d]{{0,16}}(\d{{1,3}}(?:[.,]00)?)",
     ], 0, 260, is_int=True)
+
     failed_credits = find_value([
-        r"(?:so\s*)?(?:tin chi|tc)\s*(?:no|khong dat|rot|chua dat)[^\d]{0,16}(\d{1,3})",
+        rf"(?:[s5][o0a]\s*)?{_TC}\s*(?:no|khong dat|rot|chua dat)[^\d]{{0,16}}(\d{{1,3}})",
     ], 0, 150, is_int=True)
 
-    # Also detect standalone decimal pairs if keywords were abbreviated
+    # Training points (Điểm rèn luyện)
+    drl_semester = find_value([
+        rf"{_DRL}(?!\s*{_TL})[^\d]{{0,10}}(\d{{1,3}})\b",
+    ], 0, 100, is_int=True)
+
+    drl_cumulative = find_value([
+        rf"{_DRL}\s*{_TL}[^\d]{{0,10}}(\d{{1,3}})\b",
+    ], 0, 100, is_int=True)
+
     classification = _extract_classification(folded)
-    term = _term_from_text(folded)
+    term = _term_from_text(joined)
 
     fields = {
         "gpa_4": {"value": gpa_4, "confidence": base_conf if gpa_4 is not None else 0, "needs_confirmation": True},
@@ -136,6 +202,8 @@ def parse_cpa_summary(words, lines=None) -> dict:
         "accumulated_credits": {"value": accumulated_credits, "confidence": base_conf if accumulated_credits is not None else 0, "needs_confirmation": True},
         "registered_credits": {"value": registered_credits, "confidence": base_conf if registered_credits is not None else 0, "needs_confirmation": True},
         "failed_credits": {"value": failed_credits, "confidence": base_conf if failed_credits is not None else 0, "needs_confirmation": True},
+        "drl_semester": {"value": drl_semester, "confidence": base_conf if drl_semester is not None else 0, "needs_confirmation": True},
+        "drl_cumulative": {"value": drl_cumulative, "confidence": base_conf if drl_cumulative is not None else 0, "needs_confirmation": True},
         "classification": {"value": classification, "confidence": base_conf if classification else 0, "needs_confirmation": True},
     }
 
@@ -161,14 +229,12 @@ def parse_cpa_summary(words, lines=None) -> dict:
 
 def parse_component_scores(words, lines=None) -> dict:
     """Parse course component score detail screenshots (CC, BP/QT, GK, CK, Tổng kết)."""
-    from utils import no_accent_vietnamese
     if lines is None:
         raw_text = " ".join(str(w.get("text") or w.get("t") or "") for w in (words or []))
         lines = [raw_text]
-    raw_lines = [no_accent_vietnamese(str(ln or "")).lower() for ln in lines]
+    raw_lines = [_fold_keep_punct(ln) for ln in lines]
     blob = "\n".join(raw_lines)
-    confs = [float(w["conf"]) * (100 if float(w["conf"]) <= 1 else 1) for w in (words or []) if w.get("conf") is not None]
-    base_conf = int(round(sum(confs) / len(confs))) if confs else 72
+    base_conf = _avg_conf(words)
 
     def grab(patterns):
         for pat in patterns:
@@ -179,14 +245,19 @@ def parse_component_scores(words, lines=None) -> dict:
                     return round(v, 2)
         return None
 
-    cc = grab([r"chuyen can[^\d]{0,12}(\d{1,2}(?:[.,]\d{1,2})?)"])
-    bp = grab([r"(?:bo phan|qua trinh|diem bp|diem qt|thuong ky)[^\d]{0,12}(\d{1,2}(?:[.,]\d{1,2})?)"])
-    gk = grab([r"(?:giua ky|diem gk)[^\d]{0,12}(\d{1,2}(?:[.,]\d{1,2})?)"])
-    ck = grab([r"(?:cuoi ky|ket thuc|diem thi|diem ck)[^\d]{0,12}(\d{1,2}(?:[.,]\d{1,2})?)"])
-    total = grab([r"(?:tong ket|diem hp|diem hoc phan|diem he 10)[^\d]{0,12}(\d{1,2}(?:[.,]\d{1,2})?)"])
+    cc = grab([r"chuyen can\s*[:=]?\s*(\d{1,2}(?:[.,]\d{1,2})?)"])
+    bp = grab([r"(?:bo phan|qua trinh|diem bp|diem qt|thuong ky)\s*[:=]?\s*(\d{1,2}(?:[.,]\d{1,2})?)"])
+    gk = grab([r"(?:giua ky|diem gk)\s*[:=]?\s*(\d{1,2}(?:[.,]\d{1,2})?)"])
+    ck = grab([r"(?:cuoi ky|ket thuc|diem thi|diem ck)\s*[:=]?\s*(\d{1,2}(?:[.,]\d{1,2})?)"])
+    # Avoid matching the literal "10" in table header "Diêm HP hê 10"
+    total = grab([
+        r"(?:tong ket|diem tong ket)\s*[:=]?\s*(\d{1,2}(?:[.,]\d{1,2})?)",
+        r"(?:diem hp|diem hoc phan)(?!\s*he\s*(?:10|4))\s*[:=]\s*(\d{1,2}(?:[.,]\d{1,2})?)",
+        r"diem he 10\s*[:=]?\s*([0-9][.,]\d{1,2}|10[.,]0{1,2})",
+    ])
 
     code_m = re.search(r"\b(\d{8})\b", blob)
-    tc_m = re.search(r"(?:tin chi|so tc)[^\d]{0,10}([1-9]\d?)", blob)
+    tc_m = re.search(r"(?:tin chi|so tc)\s*[:=]?\s*([1-9]\d?)\b", blob)
     letter_m = re.search(r"(?:diem chu|xep loai)[^A-DFa-df]{0,12}([A-DF]\+?)(?![A-Za-z])", blob, re.IGNORECASE)
 
     # Also attempt tabular rows (if screenshot shows multiple courses' BP/GK/CK)
@@ -230,18 +301,123 @@ def parse_component_scores(words, lines=None) -> dict:
     }
 
 
+def detect_screenshot_type(words, lines=None) -> dict:
+    """Heuristically classify an uploaded UED screenshot into one of 5 OCR modes."""
+    if lines is None:
+        raw_text = " ".join(str(w.get("text") or w.get("t") or "") for w in (words or []))
+        lines = [raw_text]
+    blob = _fold_keep_punct("\n".join(str(ln or "") for ln in lines))
+    if not blob.strip():
+        return {
+            "detected_mode": "transcript",
+            "confidence": 0,
+            "scores": {},
+            "reason": "Không đọc được văn bản trên ảnh.",
+        }
+
+    codes = set(re.findall(r"\b\d{8}\b", blob))
+    dates = re.findall(r"\b\d{1,2}[-/.]\d{1,2}[-/.]\d{4}\b", blob)
+    times = re.findall(r"\b\d{1,2}\s*[:h]\s*\d{2}\b", blob)
+    x_marks = len(re.findall(r"(?:^|\s)[xX](?=\s|$)", blob))
+
+    scores = {
+        "exam": 0,
+        "timetable": 0,
+        "transcript": 0,
+        "cpa": 0,
+        "grade_summary": 0,
+    }
+
+    # Exam signals
+    if re.search(r"lich\s*thi", blob):
+        scores["exam"] += 60
+    if re.search(r"hinh\s*thuc\s*thi|ngay\s*thi|gio\s*thi|phong\s*thi|so\s*bao\s*danh|\bsbd\b|buoi\s*thi", blob):
+        scores["exam"] += 35
+    if dates and times:
+        scores["exam"] += 25
+    if re.search(r"\b[a-z]\d-\d{2,3}\b", blob) and dates:
+        scores["exam"] += 15
+
+    # Timetable signals
+    if re.search(r"thoi\s*khoa\s*bieu|\btkb\b", blob):
+        scores["timetable"] += 60
+    if re.search(r"tuan\s*1\s*bat\s*dau|tiet\s*hoc|tiet\s*:", blob):
+        scores["timetable"] += 40
+    if re.search(r"\bthu\s*[2-7]\b", blob):
+        scores["timetable"] += 25
+    if x_marks >= 2:
+        scores["timetable"] += 25
+    if re.search(r"\btuan\s*:", blob):
+        scores["timetable"] += 20
+
+    # Transcript signals
+    if re.search(r"dvht|diem\s*hp|lan\s*1|lan\s*2|ma\s*hp|ten\s*hoc\s*phan", blob):
+        scores["transcript"] += 40
+    if len(codes) >= 3:
+        scores["transcript"] += 40
+    elif len(codes) >= 1 and not scores["exam"] and not scores["timetable"]:
+        scores["transcript"] += 18
+    if re.search(r"\b[0-9][.,]\d\s+[a-df]\+?(?![a-z])", blob):
+        scores["transcript"] += 25
+
+    # CPA summary signals
+    cpa_hits = 0
+    if re.search(rf"{_TB}\s*{_TL}|cpa", blob):
+        cpa_hits += 1
+        scores["cpa"] += 40
+    if re.search(rf"{_TB}\s*(?:hoc ky|hk)|gpa", blob):
+        cpa_hits += 1
+        scores["cpa"] += 30
+    if re.search(rf"{_TC}\s*{_TL}", blob):
+        cpa_hits += 1
+        scores["cpa"] += 25
+    if re.search(_DRL, blob):
+        scores["cpa"] += 15
+    # If the screenshot has many course rows, prefer transcript over summary
+    if len(codes) >= 3:
+        scores["cpa"] = max(0, scores["cpa"] - 35)
+
+    # Component scores signals
+    if re.search(r"chuyen\s*can|bo\s*phan|qua\s*trinh|diem\s*bp|diem\s*qt|thuong\s*ky", blob):
+        scores["grade_summary"] += 45
+    if re.search(r"giua\s*ky|diem\s*gk", blob):
+        scores["grade_summary"] += 30
+    if re.search(r"cuoi\s*ky|diem\s*ck|diem\s*thi", blob) and not scores["exam"]:
+        scores["grade_summary"] += 25
+    if len(codes) >= 4 and scores["grade_summary"] < 60:
+        scores["grade_summary"] = max(0, scores["grade_summary"] - 20)
+
+    best_mode = max(scores, key=lambda k: scores[k])
+    best_score = scores[best_mode]
+    second_score = sorted(scores.values(), reverse=True)[1]
+    if best_score <= 0:
+        return {
+            "detected_mode": "transcript",
+            "confidence": 20,
+            "scores": scores,
+            "reason": "Không có từ khóa rõ ràng; mặc định chọn bảng điểm.",
+        }
+
+    margin = best_score - second_score
+    conf = int(round(max(35, min(98, 45 + best_score * 0.45 + margin * 0.35))))
+    reasons = {
+        "exam": "Phát hiện cấu trúc lịch thi (tiêu đề/ngày/giờ/phòng thi).",
+        "timetable": "Phát hiện cấu trúc thời khóa biểu (thứ/tiết/tuần học).",
+        "transcript": "Phát hiện danh sách học phần & điểm (mã HP 8 số/DVHT/điểm chữ).",
+        "cpa": "Phát hiện bảng tổng kết GPA/CPA & tín chỉ tích lũy.",
+        "grade_summary": "Phát hiện điểm thành phần (chuyên cần/BP/GK/CK).",
+    }
+    return {
+        "detected_mode": best_mode,
+        "confidence": conf,
+        "scores": scores,
+        "reason": reasons.get(best_mode, ""),
+    }
+
+
 def annotate_transcript_rows(rows: list[dict], word_list: list[dict] | None = None) -> list[dict]:
     """Attach numeric confidence, validation status, and suggested course_status."""
-    confs = []
-    for w in word_list or []:
-        c = w.get("conf")
-        if c is not None:
-            try:
-                f = float(c)
-                confs.append(f * 100 if f <= 1 else f)
-            except (TypeError, ValueError):
-                pass
-    word_avg = int(round(sum(confs) / len(confs))) if confs else 76
+    word_avg = _avg_conf(word_list) if word_list else 76
 
     out = []
     for row in rows:

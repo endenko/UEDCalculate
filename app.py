@@ -289,8 +289,22 @@ def _fold_line(line):
 def extract_term(lines):
     """Đọc 'Học kỳ: 2 - Năm học: 2024 - 2025'. Thiếu kỳ hoặc thiếu năm thì không đoán."""
     folded = _fold_line("\n".join(lines or []))
+    # Normalize Latin Extended characters (e.g. Näm -> nam, boc -> hoc) while keeping hyphens
+    raw_lines = [ocr_summary._fold_keep_punct(ln) for ln in (lines or [])]
+    raw_joined = "\n".join(raw_lines)
     hk = re.search(r"h\w{0,3}c\s*k[yi]\w*\s*[:\-]?\s*(he|\d)", folded)
-    nam = re.search(r"n\w{0,3}m\s*h\w{0,3}c\s*[:\-]?\s*(20\d{2})\s*-\s*(20\d{2})", folded)
+    if not hk:
+        hk = re.search(r"h\w{0,3}c\s*k[yi]\w*\s*[:\-]?\s*(he|\d)", raw_joined)
+    nam = re.search(r"n\w{0,3}m\s*[hb]\w{0,3}c\s*[:\-]?\s*(20\d{2})\s*[-–]\s*(20\d{2})", raw_joined)
+    if not nam:
+        nam = re.search(r"n\w{0,3}m\s*h\w{0,3}c\s*[:\-]?\s*(20\d{2})\s*-\s*(20\d{2})", folded)
+    if hk and not nam:
+        # Strict fallback only when semester header line explicitly contains a valid YYYY - YYYY range
+        for rln in raw_lines[:4]:
+            if re.search(r"h\w{0,3}c\s*k[yi]\w*", rln):
+                nam = re.search(r"\b(20\d{2})\s*[-–]\s*(20\d{2})\b", rln)
+                if nam:
+                    break
     if not hk or not nam:
         return None
     ky = hk.group(1)
@@ -786,35 +800,42 @@ def _run_ocr_file(path, mode):
         elif norm_mode == "transcript":
             norm_mode = "computer"
 
-        if norm_mode in ("exam", "timetable"):
-            prepared = prepare_exif_image(path)
-            ocr_path = prepared or path
-            words = engines.computer_words(ocr_path)
-            parsed = schedule_ocr.parse_exam(words) if norm_mode == "exam" else schedule_ocr.parse_timetable(words)
+        def _engine_name():
+            return "rapidocr-onnx" if engines.OCR_HANDWRITING_ENGINE == "rapid" or not engines._tesseract_is_available() else "tesseract"
+
+        def _attach_detection(payload, expected_key, detection, auto_detected=False):
+            det_mode = detection.get("detected_mode") or expected_key
+            det_conf = int(detection.get("confidence") or 0)
+            payload["detectedMode"] = det_mode
+            payload["detectionConfidence"] = det_conf
+            payload["detectionReason"] = detection.get("reason") or ""
+            payload["autoDetected"] = auto_detected
+            if not auto_detected and det_mode != expected_key and det_conf >= 72:
+                payload["modeMismatch"] = True
+            return payload
+
+        def _build_schedule_payload(target_mode, words, detection, auto_detected=False):
+            parsed = schedule_ocr.parse_exam(words) if target_mode == "exam" else schedule_ocr.parse_timetable(words)
             parsed["rows"] = schedule_ocr.attach_catalog(parsed.get("rows") or [])
-            return {
+            payload = {
                 "success": True,
-                "mode": norm_mode,
-                "jobType": "examination" if norm_mode == "exam" else "timetable",
+                "mode": target_mode,
+                "jobType": "examination" if target_mode == "exam" else "timetable",
                 "rows": parsed["rows"],
                 "meta": {k: v for k, v in parsed.items() if k not in ("rows", "warnings")},
                 "warnings": parsed.get("warnings") or [],
                 "needs_confirmation": True,
-                "engine": "rapidocr-onnx" if engines.OCR_HANDWRITING_ENGINE == "rapid" or not engines._tesseract_is_available() else "tesseract",
+                "engine": _engine_name(),
                 "data": [],
             }
+            return _attach_detection(payload, target_mode, detection, auto_detected)
 
-        if norm_mode in ("cpa", "grade_summary"):
-            use_phone = looks_like_phone_capture(path)
-            prepared = prepare_phone_image(path) if use_phone else prepare_exif_image(path)
-            ocr_path = prepared or path
-            words = engines.computer_words(ocr_path)
-            lines = reconstruct_lines(words, 'phone' if use_phone else 'computer')
-            parsed = ocr_summary.parse_cpa_summary(words, lines) if norm_mode == "cpa" else ocr_summary.parse_component_scores(words, lines)
-            return {
+        def _build_summary_payload(target_mode, words, lines, detection, auto_detected=False):
+            parsed = ocr_summary.parse_cpa_summary(words, lines) if target_mode == "cpa" else ocr_summary.parse_component_scores(words, lines)
+            payload = {
                 "success": True,
-                "mode": norm_mode,
-                "jobType": norm_mode,
+                "mode": target_mode,
+                "jobType": target_mode,
                 "kind": parsed.get("kind"),
                 "fields": parsed.get("fields"),
                 "summary": parsed.get("summary"),
@@ -823,9 +844,64 @@ def _run_ocr_file(path, mode):
                 "confidence": parsed.get("confidence", 0),
                 "needs_confirmation": True,
                 "warnings": parsed.get("warnings") or [],
-                "engine": "rapidocr-onnx" if engines.OCR_HANDWRITING_ENGINE == "rapid" or not engines._tesseract_is_available() else "tesseract",
+                "engine": _engine_name(),
                 "data": [],
             }
+            return _attach_detection(payload, target_mode, detection, auto_detected)
+
+        def _build_transcript_payload(words, lines, engine, detection, auto_detected=False):
+            extracted_data = parse_computer(lines)
+            term = extract_term(lines)
+            extracted_data = ocr_summary.annotate_transcript_rows(extracted_data, words)
+            for row in extracted_data:
+                row["hoc_ky"] = term["hoc_ky"] if term else None
+                row["nam_hoc"] = term["nam_hoc"] if term else None
+                row["term_unknown"] = term is None
+            payload = {
+                "success": True,
+                "mode": "transcript",
+                "jobType": "transcript",
+                "data": extracted_data,
+                "rows": extracted_data,
+                "engine": engine,
+                "term": term,
+                "term_label": term_label(term),
+                "needs_confirmation": True,
+                "warnings": (["Không xác định được học kỳ/năm học trên ảnh; vui lòng chọn học kỳ trước khi lưu."] if term is None else []),
+            }
+            return _attach_detection(payload, "transcript", detection, auto_detected)
+
+        if norm_mode == "auto":
+            use_phone = looks_like_phone_capture(path)
+            prepared = prepare_phone_image(path) if use_phone else prepare_exif_image(path)
+            ocr_path = prepared or path
+            words = engines.computer_words(ocr_path)
+            lines = reconstruct_lines(words, 'phone' if use_phone else 'computer')
+            detection = ocr_summary.detect_screenshot_type(words, lines)
+            det = detection["detected_mode"]
+            if det in ("exam", "timetable"):
+                return _build_schedule_payload(det, words, detection, auto_detected=True)
+            if det in ("cpa", "grade_summary"):
+                return _build_summary_payload(det, words, lines, detection, auto_detected=True)
+            eng = _engine_name() + ('+phone' if use_phone else '')
+            return _build_transcript_payload(words, lines, eng, detection, auto_detected=True)
+
+        if norm_mode in ("exam", "timetable"):
+            prepared = prepare_exif_image(path)
+            ocr_path = prepared or path
+            words = engines.computer_words(ocr_path)
+            lines = reconstruct_lines(words, 'computer')
+            detection = ocr_summary.detect_screenshot_type(words, lines)
+            return _build_schedule_payload(norm_mode, words, detection, auto_detected=False)
+
+        if norm_mode in ("cpa", "grade_summary"):
+            use_phone = looks_like_phone_capture(path)
+            prepared = prepare_phone_image(path) if use_phone else prepare_exif_image(path)
+            ocr_path = prepared or path
+            words = engines.computer_words(ocr_path)
+            lines = reconstruct_lines(words, 'phone' if use_phone else 'computer')
+            detection = ocr_summary.detect_screenshot_type(words, lines)
+            return _build_summary_payload(norm_mode, words, lines, detection, auto_detected=False)
 
         use_phone = norm_mode == 'phone' or (norm_mode == 'computer' and looks_like_phone_capture(path))
         if use_phone:
@@ -840,30 +916,30 @@ def _run_ocr_file(path, mode):
             word_list, engine = engines.handwriting_words(ocr_path)
             lines = reconstruct_lines(word_list, norm_mode)
             extracted_data = parse_handwriting(lines)
+            term = extract_term(lines)
+            extracted_data = ocr_summary.annotate_transcript_rows(extracted_data, word_list)
+            for row in extracted_data:
+                row["hoc_ky"] = term["hoc_ky"] if term else None
+                row["nam_hoc"] = term["nam_hoc"] if term else None
+                row["term_unknown"] = term is None
+            return {
+                "success": True,
+                "mode": "transcript",
+                "jobType": "transcript",
+                "data": extracted_data,
+                "rows": extracted_data,
+                "engine": engine,
+                "term": term,
+                "term_label": term_label(term),
+                "needs_confirmation": True,
+                "warnings": (["Không xác định được học kỳ/năm học trên ảnh; vui lòng chọn học kỳ trước khi lưu."] if term is None else []),
+            }
         else:
             word_list = engines.computer_words(ocr_path)
             lines = reconstruct_lines(word_list, 'phone' if use_phone else 'computer')
-            extracted_data = parse_computer(lines)
-            engine = 'rapidocr-onnx' if (engines.OCR_HANDWRITING_ENGINE == 'rapid' or not engines._tesseract_is_available()) else 'tesseract'
-            if use_phone:
-                engine = engine + '+phone'
-        term = extract_term(lines)
-        extracted_data = ocr_summary.annotate_transcript_rows(extracted_data, word_list)
-        for row in extracted_data:
-            row["hoc_ky"] = term["hoc_ky"] if term else None
-            row["nam_hoc"] = term["nam_hoc"] if term else None
-            row["term_unknown"] = term is None
-        return {
-            "success": True,
-            "jobType": "transcript",
-            "data": extracted_data,
-            "rows": extracted_data,
-            "engine": engine,
-            "term": term,
-            "term_label": term_label(term),
-            "needs_confirmation": True,
-            "warnings": (["Không xác định được học kỳ/năm học trên ảnh; vui lòng chọn học kỳ trước khi lưu."] if term is None else []),
-        }
+            detection = ocr_summary.detect_screenshot_type(word_list, lines)
+            engine = _engine_name() + ('+phone' if use_phone else '')
+            return _build_transcript_payload(word_list, lines, engine, detection, auto_detected=False)
     except PhotoPrepareError as exc:
         return {"success": False, "error": str(exc)}
     except Exception as exc:
@@ -958,10 +1034,19 @@ def api_ocr_examination():
     return _dispatch_sync_ocr('examination')
 
 
+@app.route('/api/ocr/auto', methods=['POST'])
+@ocr_limit
+def api_ocr_auto():
+    return _dispatch_sync_ocr('auto')
+
+
 @app.route('/api/ocr/transcript', methods=['POST'])
 @ocr_limit
 def api_ocr_transcript():
-    return _dispatch_sync_ocr(request.form.get('mode', 'transcript'))
+    src = (request.form.get('source_mode') or request.form.get('mode') or 'transcript').strip().lower()
+    if src not in ('computer', 'phone', 'handwriting', 'transcript'):
+        src = 'transcript'
+    return _dispatch_sync_ocr(src)
 
 
 @app.route('/api/ocr/cpa', methods=['POST'])

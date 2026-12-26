@@ -259,6 +259,7 @@ export async function renderGrades(container, navigate, params = {}) {
                     <div class="row">
                         <button class="hero-pill-btn" id="btnOcrTr">${icon('camera')} OCR bảng điểm</button>
                         <button class="hero-pill-btn" id="btnOcrCpa">${icon('award')} OCR CPA</button>
+                        <button class="hero-pill-btn" id="btnQrGrades">${icon('qr-code')} Mã QR</button>
                     </div>
                 </div>
                 <div class="cpa-gauge-wrap" style="margin-top:14px;">
@@ -497,6 +498,42 @@ export async function renderGrades(container, navigate, params = {}) {
 
         container.querySelector('#btnOcrTr').onclick = () => navigate('ocr', { type: 'transcript' });
         container.querySelector('#btnOcrCpa').onclick = () => navigate('ocr', { type: 'cpa' });
+        container.querySelector('#btnQrGrades').onclick = () => {
+            const rank = scopedStats.classification || summarySnap?.classification || 'Chưa xếp loại';
+            const lines = [
+                `UED Calculate - Tom tat hoc tap`,
+                `Sinh vien: ${prof?.fullName || 'SV UED'} (${prof?.cohort || 'K2024'})`,
+                `Pham vi: ${scopeTitle}`,
+                `CPA/GPA: ${heroCpa !== null ? formatVnNumber(heroCpa) : '-'} / 4.00`,
+                `Xep loai: ${rank}`,
+                `Tin chi tich luy: ${heroCredits} / ${overallStats.programCredits}`,
+                `Tin chi hoc lai: ${overallStats.retakeCreditsSecond}`,
+            ];
+            const plain = lines.join('\n').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd').replace(/Đ/g, 'D');
+            openModal({
+                title: 'Mã QR tóm tắt kết quả học tập',
+                html: `
+                    <div class="stack" style="align-items:center;text-align:center;">
+                        <div class="qr-share-box" id="grQrShare"></div>
+                        <pre class="xs muted" style="text-align:left;width:100%;white-space:pre-wrap;background:var(--muted);padding:10px;border-radius:12px;margin:0;">${esc(lines.join('\n'))}</pre>
+                        <div class="xs muted">Tạo ngoại tuyến 100% trên thiết bị — tiện chia sẻ nhanh với phụ huynh hoặc bạn bè.</div>
+                    </div>
+                `,
+                onMount: (root) => {
+                    const box = root.querySelector('#grQrShare');
+                    if (window.qrcode && box) {
+                        try {
+                            const qr = window.qrcode(0, 'L');
+                            qr.addData(plain.slice(0, 600));
+                            qr.make();
+                            box.innerHTML = qr.createImgTag(4, 8);
+                        } catch (_e) {
+                            box.textContent = 'Không thể tạo mã QR.';
+                        }
+                    }
+                },
+            });
+        };
         container.querySelector('#btnOpenSim').onclick = () => navigate('simulator');
         container.querySelector('#btnManageSem').onclick = () => navigate('semesters');
         container.querySelector('#btnAddCourse').onclick = () => openCourseModal(sortedSems, null);

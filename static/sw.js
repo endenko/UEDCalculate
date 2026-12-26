@@ -1,5 +1,5 @@
 /* UED Calculate Service Worker v3 — offline-first app shell + deduplicated local reminders */
-const CACHE = 'ued-calculate-static-v6';
+const CACHE = 'ued-calculate-static-v7';
 const PRECACHE = [
     '/',
     '/offline.html',
@@ -20,6 +20,7 @@ const PRECACHE = [
     '/static/app/views/roadmap.js',
     '/static/app/views/catalog.js',
     '/static/app/views/reminders.js',
+    '/static/app/views/study-hub.js',
     '/static/app/views/settings.js',
     '/static/app/main.js',
     '/static/vendor/chart.umd.min.js',

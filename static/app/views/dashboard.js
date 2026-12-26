@@ -12,7 +12,7 @@ import { esc, formatCountdown, icon, renderIcons, semesterFullLabel } from '../u
 let miniChart = null;
 
 export async function renderDashboard(container, navigate) {
-    const [profile, sem, settings, courses, classesAll, examsAll, reminders] = await Promise.all([
+    const [profile, sem, settings, courses, classesAll, examsAll, reminders, studySessions, attLogs] = await Promise.all([
         getProfile(),
         getCurrentSemester(),
         getSettings(),
@@ -20,7 +20,19 @@ export async function renderDashboard(container, navigate) {
         getAll('timetables'),
         getAll('examinations'),
         getAll('reminders'),
+        getAll('study_sessions'),
+        getAll('attendance_logs'),
     ]);
+
+    const todayIso = `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}-${String(new Date().getDate()).padStart(2, '0')}`;
+    const todayStudyMins = (studySessions || [])
+        .filter((s) => String(s.completedAt || '').slice(0, 10) === todayIso)
+        .reduce((acc, s) => acc + (Number(s.durationMin) || 0), 0);
+    const riskyAtt = (attLogs || []).filter((l) => {
+        const maxA = Math.max(1, Math.floor((Number(l.totalPeriods) || (Number(l.credits) || 3) * 15) * 0.2));
+        const used = (l.absences || []).reduce((acc, a) => acc + (Number(a.periods) || 0), 0);
+        return used / maxA >= 0.85;
+    });
 
     const stats = calculateAcademicStats(courses, {
         cohort: profile?.cohort,
@@ -195,7 +207,14 @@ export async function renderDashboard(container, navigate) {
                 <button class="quick-btn" data-nav="simulator"><span class="quick-icon">${icon('calculator')}</span>GPA dự kiến</button>
                 <button class="quick-btn" data-nav="grades" data-add="course"><span class="quick-icon green">${icon('plus-circle')}</span>Thêm môn học</button>
                 <button class="quick-btn" data-nav="exams" data-add="exam"><span class="quick-icon red">${icon('calendar-check')}</span>Thêm lịch thi</button>
+                <button class="quick-btn" data-nav="study"><span class="quick-icon orange">${icon('timer')}</span>Tự học${todayStudyMins > 0 ? ` (${todayStudyMins}p)` : ''}</button>
             </div>
+            ${riskyAtt.length ? `
+                <div class="error-strip" style="margin-top:12px;cursor:pointer;" data-nav="study" data-study-tab="attendance">
+                    ${icon('alert-triangle')}
+                    <span><strong>Cảnh báo chuyên cần 20%:</strong> ${riskyAtt.map((r) => esc(r.courseName)).join(', ')} đang sát/vượt giới hạn cấm thi. Nhấn để kiểm tra.</span>
+                </div>
+            ` : ''}
         </section>
 
         <!-- Academic Overview KPI Grid -->
@@ -292,6 +311,7 @@ export async function renderDashboard(container, navigate) {
             const params = {};
             if (el.dataset.ocr) params.type = el.dataset.ocr;
             if (el.dataset.add) params.add = el.dataset.add;
+            if (el.dataset.studyTab) params.tab = el.dataset.studyTab;
             navigate(route, params);
         });
     });
