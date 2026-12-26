@@ -3,7 +3,8 @@
  * Initializes IndexedDB, Service Worker v3, PWA install prompt, offline indicator, and theme.
  */
 import { ensureBootstrap, getAll, getCurrentSemester, getSettings, putItem } from './db.js';
-import { renderIcons, syncServiceWorkerReminders, toast } from './ui.js';
+import { closeModal, esc, icon, openModal, renderIcons, syncServiceWorkerReminders, toast } from './ui.js';
+import { decodeUedRoom } from './ued-campus.js';
 import { renderDashboard } from './views/dashboard.js';
 import { renderOcrCenter } from './views/ocr-center.js';
 import { renderTimetable } from './views/timetable.js';
@@ -89,6 +90,110 @@ async function syncRemindersToSW() {
     } catch (_e) { /* ignore */ }
 }
 
+async function openGlobalSearch() {
+    const [courses, classes, exams, reminders, flashcards] = await Promise.all([
+        getAll('student_courses'),
+        getAll('timetables'),
+        getAll('examinations'),
+        getAll('reminders'),
+        getAll('flashcards'),
+    ]);
+    const shortcuts = [
+        { label: 'Tổng quan hôm nay', sub: 'Lịch học, CPA & nhắc nhở', route: 'dashboard', ic: 'home' },
+        { label: 'Tự học 40-20 & Khóa thông báo', sub: 'Focus Lock, âm nền, toàn màn hình', route: 'study', params: { tab: 'pomodoro' }, ic: 'timer' },
+        { label: 'Thẻ nhớ ôn thi (Flashcards)', sub: 'Lật thẻ, trộn thẻ & nhập nhanh', route: 'study', params: { tab: 'flashcards' }, ic: 'layers' },
+        { label: 'Chuyên cần 20% (Cấm thi UED)', sub: 'Theo dõi số tiết vắng', route: 'study', params: { tab: 'attendance' }, ic: 'user-check' },
+        { label: 'Dự toán học phí UED', sub: 'Sư phạm NĐ 116 / Ngoài SP', route: 'study', params: { tab: 'tuition' }, ic: 'wallet' },
+        { label: 'Bản đồ & Phòng học UED', sub: '459 Tôn Đức Thắng · giải mã phòng', route: 'campus', ic: 'map-pin' },
+        { label: 'OCR tự động', sub: 'Quét TKB, lịch thi, bảng điểm, CPA', route: 'ocr', ic: 'scan-text' },
+        { label: 'Tính điểm dự kiến (What-if)', sub: 'Mô phỏng CPA & tốt nghiệp', route: 'simulator', ic: 'calculator' },
+        { label: 'Tiến độ CTĐT & Đăng ký học phần', sub: 'Đối chiếu 68 ngành UED', route: 'roadmap', ic: 'map' },
+        { label: 'Cá nhân, ĐRL & Sao lưu JSON', sub: 'Thông báo, dữ liệu cục bộ', route: 'settings', ic: 'settings' },
+    ];
+    const fold = (s) => String(s || '').replace(/đ/g, 'd').replace(/Đ/g, 'D').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+    openModal({
+        title: 'Tìm nhanh (Ctrl+K)',
+        wide: true,
+        html: `
+            <div class="stack" style="gap:10px;">
+                <input class="input" id="gsearchInp" placeholder="Gõ mã phòng (A5-206, TC-207), môn học, lịch thi, thẻ nhớ hoặc chức năng..." autofocus />
+                <div id="gsearchList" class="stack" style="gap:6px;max-height:55vh;overflow-y:auto;"></div>
+            </div>
+        `,
+        onMount: (root) => {
+            const inp = root.querySelector('#gsearchInp');
+            const listEl = root.querySelector('#gsearchList');
+
+            const draw = () => {
+                const rawQ = inp.value.trim();
+                const q = fold(rawQ);
+                const hits = [];
+
+                if (rawQ.length >= 2) {
+                    const dec = decodeUedRoom(rawQ);
+                    if (dec.matched) {
+                        hits.push({
+                            label: `Định vị phòng: ${dec.normalized || rawQ}`,
+                            sub: dec.summary,
+                            ic: 'map-pin',
+                            badge: 'Phòng UED',
+                            go: () => navigate('campus', { room: rawQ }),
+                        });
+                    }
+                }
+
+                shortcuts.filter((s) => !q || fold(s.label + ' ' + s.sub).includes(q)).slice(0, q ? 6 : 8).forEach((s) => {
+                    hits.push({ label: s.label, sub: s.sub, ic: s.ic, badge: 'Màn hình', go: () => navigate(s.route, s.params || {}) });
+                });
+
+                if (q) {
+                    classes.filter((c) => fold(`${c.courseName} ${c.courseCode} ${c.classroom}`).includes(q)).slice(0, 4).forEach((c) => {
+                        hits.push({ label: c.courseName, sub: `${c.classroom || '—'} · ${c.startTime || ''}`, ic: 'calendar-days', badge: 'Lịch học', go: () => navigate('timetable') });
+                    });
+                    exams.filter((e) => fold(`${e.courseName} ${e.courseCode} ${e.classroom}`).includes(q)).slice(0, 4).forEach((e) => {
+                        hits.push({ label: `Thi: ${e.courseName}`, sub: `${e.examDate || ''} · ${e.classroom || '—'}`, ic: 'clock-alert', badge: 'Lịch thi', go: () => navigate('exams') });
+                    });
+                    courses.filter((c) => fold(`${c.courseName} ${c.courseCode}`).includes(q)).slice(0, 4).forEach((c) => {
+                        hits.push({ label: c.courseName, sub: `${c.courseCode || '—'} · ${c.credits || 3} TC · Điểm: ${c.letterGrade || '—'}`, ic: 'graduation-cap', badge: 'Bảng điểm', go: () => navigate('grades') });
+                    });
+                    reminders.filter((r) => fold(`${r.title} ${r.subject}`).includes(q)).slice(0, 3).forEach((r) => {
+                        hits.push({ label: r.title, sub: r.dueDate ? r.dueDate.replace('T', ' ').slice(0, 16) : '', ic: 'bell', badge: 'Nhắc nhở', go: () => navigate('reminders') });
+                    });
+                    flashcards.filter((f) => fold(`${f.front} ${f.back} ${f.courseName}`).includes(q)).slice(0, 3).forEach((f) => {
+                        hits.push({ label: f.front, sub: `Thẻ nhớ · ${f.courseName || 'Chung'}`, ic: 'layers', badge: 'Thẻ nhớ', go: () => navigate('study', { tab: 'flashcards' }) });
+                    });
+                }
+
+                listEl.innerHTML = hits.length
+                    ? hits.map((h, i) => `
+                        <button type="button" class="gsearch-item" data-gs-i="${i}">
+                            <div class="row" style="gap:10px;min-width:0;flex:1;">
+                                <span class="quick-icon" style="width:32px;height:32px;flex-shrink:0;">${icon(h.ic)}</span>
+                                <div style="min-width:0;">
+                                    <div class="fw-700 small" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(h.label)}</div>
+                                    <div class="xs muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(h.sub)}</div>
+                                </div>
+                            </div>
+                            <span class="badge badge-blue" style="flex-shrink:0;">${esc(h.badge)}</span>
+                        </button>
+                    `).join('')
+                    : `<div class="xs muted" style="padding:14px;text-align:center;">Không tìm thấy kết quả phù hợp trên thiết bị.</div>`;
+                renderIcons(listEl);
+                listEl.querySelectorAll('[data-gs-i]').forEach((btn) => {
+                    btn.onclick = () => {
+                        closeModal();
+                        hits[Number(btn.dataset.gsI)]?.go();
+                    };
+                });
+            };
+            inp.addEventListener('input', draw);
+            draw();
+            setTimeout(() => inp.focus(), 40);
+        },
+    });
+}
+
 async function boot() {
     // 1. Initialize IndexedDB & safe legacy migration
     await ensureBootstrap();
@@ -97,9 +202,21 @@ async function boot() {
         document.documentElement.dataset.theme = 'dark';
     }
 
-    // 2. Bind navigation buttons
+    // 2. Bind navigation buttons & Global Quick Search (Ctrl+K)
     document.querySelectorAll('[data-route]').forEach((el) => {
         el.addEventListener('click', () => navigate(el.dataset.route));
+    });
+    document.getElementById('btnGlobalSearch')?.addEventListener('click', () => openGlobalSearch());
+    window.addEventListener('keydown', (ev) => {
+        if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
+            ev.preventDefault();
+            openGlobalSearch();
+        }
+    });
+    window.addEventListener('uedcalc:focus-lock', (ev) => {
+        const pill = document.getElementById('topbarFocusPill');
+        if (!pill) return;
+        pill.hidden = !(ev.detail && ev.detail.active && Date.now() < ev.detail.until);
     });
 
     // 3. Theme toggle

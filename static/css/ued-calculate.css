@@ -1192,3 +1192,66 @@ table.data-table tr.row-danger { background: var(--red-soft); }
   font-weight: 800;
   font-size: 14px;
 }
+
+/* ===== Flashcards & Global Quick Search Styles ===== */
+.flashcard-box {
+  min-height: 195px;
+  border-radius: 20px;
+  border: 2px solid var(--blue);
+  background: var(--card);
+  padding: 24px 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+  transition: transform 0.16s ease, background 0.16s ease, border-color 0.16s ease;
+  user-select: none;
+}
+.flashcard-box:hover {
+  transform: translateY(-2px);
+}
+.flashcard-box.flipped {
+  border-color: var(--green);
+  background: var(--green-soft);
+}
+.flashcard-box .fc-text {
+  font-size: 19px;
+  font-weight: 800;
+  line-height: 1.38;
+  color: var(--text);
+}
+
+.gsearch-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s;
+}
+.gsearch-item:hover {
+  border-color: var(--blue);
+  background: var(--blue-light);
+}
+
+#topbarFocusPill {
+  border: none;
+  cursor: pointer;
+  white-space: nowrap;
+}
+@media (max-width: 640px) {
+  #topbarFocusPill span {
+    display: none;
+  }
+}

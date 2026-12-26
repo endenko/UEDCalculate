@@ -38,6 +38,7 @@ tags:
 | IndexedDB v2 Reload | `study_sessions` & `attendance_logs` persisted across full page reload | PASS |
 | Deep Focus 40-20 & Focus Lock | Default `40:00`, Focus Lock pill, Fullscreen overlay, ambient Web Audio, tab-switch guard | PASS |
 | UED Campus Map & `room_notes` v3 | `A5-206` decoded (`Nhà Khuê Văn · Tầng 2 · Phòng 06`), SVG zone click, Dashboard→`TC-207` jump, note persisted | PASS |
+| Flashcards v4, `Ctrl+K` & Settings | Batch import, flip, `50%` mastery persisted, topbar Focus Lock pill, `A5-206` quick search jump, `30m` class lead & test notif | PASS |
 | Responsive Mobile | `390×844` viewport screenshots, zero horizontal overflow | PASS |
 | Console / Page Errors | `0` page errors, `0` unexpected console errors | PASS |
 
@@ -50,7 +51,7 @@ tags:
 
 ## Knowledge Graph
 
-- Re-indexed with **Graphify AST**: `90` code files, `1,967` nodes, `5,205` edges, `84` communities (`graphify-out/graph.json`).
+- Re-indexed with **Graphify AST**: `90` code files, `1,968` nodes, `5,230` edges, `83` communities (`graphify-out/graph.json`).
 
 ## Deployment
 
@@ -64,4 +65,4 @@ tags:
   - `POST /api/academic/grades/calculate` → `200 OK` (`scoped.cpa: 3.25`, `rule: "qd1586"`)
   - `POST /api/ocr/timetable` (`thoi-khoa-bieu.png`) → `200 OK` (`ma_hp: "31241014"`, `tiet: [1, 2]`, `tuan: [1, 5]`, `week_start: "2026-08-17"`, `confidence: 85`)
 
-Linked notes: [[00-Index]] · [[01-Repository-Audit-and-Feature-Mapping]] · [[02-System-and-Data-Architecture]] · [[03-API-Contracts-and-Risks]] · [[06-OCR-Benchmark-and-Student-Features]] · [[07-Focus-Lock-and-UED-Campus-Map]]
+Linked notes: [[00-Index]] · [[01-Repository-Audit-and-Feature-Mapping]] · [[02-System-and-Data-Architecture]] · [[03-API-Contracts-and-Risks]] · [[06-OCR-Benchmark-and-Student-Features]] · [[07-Focus-Lock-and-UED-Campus-Map]] · [[08-Flashcards-Quick-Search-and-Registration]]

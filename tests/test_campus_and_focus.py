@@ -24,10 +24,17 @@ class CampusAndFocusTests(unittest.TestCase):
         sw = self.client.get("/sw.js")
         self.assertEqual(sw.status_code, 200)
         text = sw.get_data(as_text=True)
-        self.assertIn("ued-calculate-static-v8", text)
+        self.assertIn("ued-calculate-static-v9", text)
         self.assertIn("focus_lock", text)
         self.assertIn("/static/app/ued-campus.js", text)
         self.assertIn("/static/app/views/campus-map.js", text)
+
+        mf = self.client.get("/manifest.webmanifest")
+        self.assertEqual(mf.status_code, 200)
+        shortcuts = json.loads(mf.get_data(as_text=True)).get("shortcuts") or []
+        urls = {s.get("url") for s in shortcuts}
+        self.assertIn("/#study", urls)
+        self.assertIn("/#campus", urls)
 
     def test_decode_ued_room_via_node(self):
         if not shutil.which("node"):

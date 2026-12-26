@@ -2,11 +2,11 @@
  * UED Calculate Academic Progress & UED Curriculum Roadmap (Tiến độ học tập)
  * Reuses /api/programs & /api/academic/roadmap backed by ke_hoach_dao_tao.json.
  */
-import { getAll, getProfile, putItem } from '../db.js';
-import { esc, icon, renderIcons, toast } from '../ui.js';
+import { getAll, getCurrentSemester, getProfile, putItem, uid } from '../db.js';
+import { esc, icon, renderIcons, semesterShortLabel, toast } from '../ui.js';
 
 export async function renderRoadmap(container) {
-    const [profile, courses] = await Promise.all([getProfile(), getAll('student_courses')]);
+    const [profile, courses, curSem] = await Promise.all([getProfile(), getAll('student_courses'), getCurrentSemester()]);
     let programs = [];
     let road = null;
     let offlineErr = '';
@@ -48,6 +48,10 @@ export async function renderRoadmap(container) {
 
     function paint() {
         const selected = profile?.programId || '';
+        const regList = [];
+        const curInProgCredits = courses
+            .filter((c) => c.courseStatus === 'in_progress' && (!curSem || c.semesterId === curSem.semesterId))
+            .reduce((s, c) => s + (Number(c.credits) || 0), 0);
         container.innerHTML = `
             <section class="hero-blue">
                 <div class="hero-meta">Đối chiếu chương trình đào tạo chính thức UED (${programs.length || 68} ngành)</div>
@@ -98,7 +102,10 @@ export async function renderRoadmap(container) {
                     </div>
                 </section>
 
-                <div class="card small" style="margin-bottom:16px;">${esc(road.note)}</div>
+                <div class="card small row-between" style="margin-bottom:16px;flex-wrap:wrap;gap:8px;">
+                    <span>${esc(road.note)}</span>
+                    <span class="badge ${curInProgCredits > 24 ? 'badge-red' : 'badge-blue'} tabular">Đang đăng ký ${esc(semesterShortLabel(curSem))}: ${curInProgCredits} TC${curInProgCredits > 24 ? ' (vượt ngưỡng 24 TC!)' : ''}</span>
+                </div>
 
                 ${(road.semesters || []).length ? `
                     <div class="stack">
@@ -109,13 +116,17 @@ export async function renderRoadmap(container) {
                                     ${[...(s.bat_buoc || []), ...(s.tu_chon || [])].map((row) => {
                                         const stBadge = row.status === 'dat' ? 'badge-green' : (row.status === 'dang_hoc' ? 'badge-blue' : 'badge-muted');
                                         const stText = row.status === 'dat' ? 'Đã đạt' : (row.status === 'dang_hoc' ? 'Đang học' : 'Chưa học');
+                                        const regIdx = row.status === 'chua_hoc' ? regList.push(row) - 1 : -1;
                                         return `
-                                            <div class="row-between small" style="border:1px solid var(--border);border-radius:12px;padding:8px 10px;">
-                                                <div>
+                                            <div class="row-between small" style="border:1px solid var(--border);border-radius:12px;padding:8px 10px;gap:8px;">
+                                                <div style="min-width:0;">
                                                     <div class="fw-700">${esc(row.ten_mon)}</div>
                                                     <div class="xs muted tabular">${esc(row.ma_hp || '—')} · ${row.tin_chi} TC · ${row.loai === 'tu_chon' ? 'Tự chọn' : 'Bắt buộc'}</div>
                                                 </div>
-                                                <span class="badge ${stBadge}">${stText}</span>
+                                                <div class="row" style="gap:6px;flex-shrink:0;">
+                                                    ${regIdx >= 0 && curSem ? `<button type="button" class="btn btn-soft btn-sm" style="padding:3px 8px;font-size:11.5px;" data-reg-idx="${regIdx}">+ ĐK kỳ này</button>` : ''}
+                                                    <span class="badge ${stBadge}">${stText}</span>
+                                                </div>
                                             </div>
                                         `;
                                     }).join('')}
@@ -135,6 +146,40 @@ export async function renderRoadmap(container) {
         renderIcons(container);
 
         container.querySelector('#rmProgramSel').onchange = (e) => loadProgram(e.target.value);
+        container.querySelectorAll('[data-reg-idx]').forEach((btn) => {
+            btn.onclick = async () => {
+                const row = regList[Number(btn.dataset.regIdx)];
+                if (!row || !curSem) return;
+                const fresh = await getAll('student_courses');
+                const dup = fresh.some((c) =>
+                    c.semesterId === curSem.semesterId
+                    && ((row.ma_hp && c.courseCode === row.ma_hp) || (c.courseName || '').toLowerCase() === (row.ten_mon || '').toLowerCase())
+                );
+                if (dup) {
+                    toast(`Học phần "${row.ten_mon}" đã có trong ${semesterShortLabel(curSem)}!`, 'warning');
+                    return;
+                }
+                const rec = {
+                    recordId: uid('sc'),
+                    semesterId: curSem.semesterId,
+                    academicYear: curSem.academicYear,
+                    semesterType: curSem.semesterType,
+                    courseCode: row.ma_hp || '',
+                    courseName: row.ten_mon,
+                    credits: Number(row.tin_chi) || 3,
+                    score10: null,
+                    letterGrade: '',
+                    gradePoint: null,
+                    courseStatus: 'in_progress',
+                    attemptNumber: 1,
+                    source: 'roadmap_plan',
+                };
+                await putItem('student_courses', rec);
+                courses.push(rec);
+                toast(`Đã thêm "${row.ten_mon}" vào ${semesterShortLabel(curSem)}!`, 'success');
+                await loadProgram(profile.programId);
+            };
+        });
         container.querySelector('#btnSaveCr').onclick = async () => {
             profile.programCredits = Number(container.querySelector('#rmTargetCr').value) || 130;
             await putItem('student_profile', profile);

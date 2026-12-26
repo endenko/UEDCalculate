@@ -204,8 +204,14 @@ function computeStreak(sessions) {
 export async function renderStudyHub(container, navigate, params = {}) {
     const [semesters, curSem] = await Promise.all([getAll('semesters'), getCurrentSemester()]);
     const state = {
-        tab: ['pomodoro', 'attendance', 'tuition', 'exam_prep'].includes(params.tab) ? params.tab : 'pomodoro',
+        tab: ['pomodoro', 'attendance', 'tuition', 'exam_prep', 'flashcards'].includes(params.tab) ? params.tab : 'pomodoro',
         semesterId: curSem?.semesterId || semesters[0]?.semesterId || '',
+        fcDeck: 'all',
+        fcOnlyUnmastered: false,
+        fcIndex: 0,
+        fcFlipped: false,
+        fcShuffledIds: null,
+        fcShowBatch: false,
         tuitionType: 'su_pham', // su_pham | ngoai_sp
         ratePerCredit: 480000,
         retakeMultiplier: 1.0,
@@ -385,12 +391,13 @@ export async function renderStudyHub(container, navigate, params = {}) {
 
     async function paint() {
         const sem = semesters.find((s) => s.semesterId === state.semesterId) || curSem;
-        const [sessions, attLogs, courses, exams, reminders] = await Promise.all([
+        const [sessions, attLogs, courses, exams, reminders, flashcards] = await Promise.all([
             getAll('study_sessions'),
             getAll('attendance_logs'),
             getAll('student_courses'),
             getAll('examinations'),
             getAll('reminders'),
+            getAll('flashcards'),
         ]);
         const semCourses = await discoverSemesterCourses(state.semesterId);
 
@@ -420,6 +427,7 @@ export async function renderStudyHub(container, navigate, params = {}) {
                 <button class="seg-btn ${state.tab === 'attendance' ? 'active' : ''}" data-tab="attendance">${icon('user-check')} Chuyên cần 20%</button>
                 <button class="seg-btn ${state.tab === 'tuition' ? 'active' : ''}" data-tab="tuition">${icon('wallet')} Học phí</button>
                 <button class="seg-btn ${state.tab === 'exam_prep' ? 'active' : ''}" data-tab="exam_prep">${icon('sparkles')} Trợ lý ôn thi</button>
+                <button class="seg-btn ${state.tab === 'flashcards' ? 'active' : ''}" data-tab="flashcards">${icon('layers')} Thẻ nhớ</button>
             </div>
 
             <div id="studyTabBody"></div>
@@ -980,6 +988,225 @@ export async function renderStudyHub(container, navigate, params = {}) {
                 });
                 toast('Đã tạo nhắc hạn đóng học phí!', 'success');
             };
+            return;
+        }
+
+        // ── TAB 5: FLASHCARDS ÔN THI ──────────────────────────────
+        if (state.tab === 'flashcards') {
+            const deckNames = new Map();
+            semCourses.forEach((c) => deckNames.set(c.courseKey, c.courseName));
+            flashcards.forEach((f) => {
+                const k = f.courseKey || 'chung';
+                if (!deckNames.has(k)) deckNames.set(k, f.courseName || 'Tự học chung');
+            });
+
+            let filtered = flashcards.filter((f) => state.fcDeck === 'all' || (f.courseKey || 'chung') === state.fcDeck);
+            const totalInDeck = filtered.length;
+            const masteredInDeck = filtered.filter((f) => f.mastered).length;
+            const masteryPct = totalInDeck ? Math.round((masteredInDeck / totalInDeck) * 100) : 0;
+
+            let reviewPool = state.fcOnlyUnmastered ? filtered.filter((f) => !f.mastered) : [...filtered];
+            if (Array.isArray(state.fcShuffledIds) && state.fcShuffledIds.length) {
+                const order = new Map(state.fcShuffledIds.map((id, i) => [id, i]));
+                reviewPool.sort((a, b) => (order.get(a.cardId) ?? 999) - (order.get(b.cardId) ?? 999));
+            }
+            const curCard = reviewPool.length ? reviewPool[state.fcIndex % reviewPool.length] : null;
+
+            body.innerHTML = `
+                <div class="grid grid-3" style="gap:10px;margin-bottom:14px;">
+                    <div class="kpi-card">
+                        <div class="kpi-label">Tổng số thẻ</div>
+                        <div class="kpi-val tabular" style="color:var(--blue);">${totalInDeck}</div>
+                    </div>
+                    <div class="kpi-card">
+                        <div class="kpi-label">Đã thuộc</div>
+                        <div class="kpi-val tabular" style="color:var(--green);">${masteredInDeck}</div>
+                    </div>
+                    <div class="kpi-card">
+                        <div class="kpi-label">Độ thành thạo</div>
+                        <div class="kpi-val tabular">${masteryPct}%</div>
+                        <div class="progress-track" style="margin-top:6px;"><div class="progress-fill" style="width:${masteryPct}%;background:var(--green);"></div></div>
+                    </div>
+                </div>
+
+                <div class="card stack" style="margin-bottom:14px;">
+                    <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+                        <select class="select" id="fcDeckSel" style="width:auto;min-width:170px;">
+                            <option value="all" ${state.fcDeck === 'all' ? 'selected' : ''}>Tất cả môn học (${flashcards.length})</option>
+                            ${Array.from(deckNames.entries()).map(([k, name]) => `<option value="${esc(k)}" ${state.fcDeck === k ? 'selected' : ''}>${esc(name)}</option>`).join('')}
+                        </select>
+                        <div class="row" style="gap:8px;">
+                            <label class="row xs muted" style="cursor:pointer;">
+                                <input type="checkbox" id="chkFcUnmastered" ${state.fcOnlyUnmastered ? 'checked' : ''} />
+                                Chỉ ôn thẻ chưa thuộc
+                            </label>
+                            <button type="button" class="btn btn-outline btn-sm" id="btnFcShuffle">${icon('shuffle')} Trộn thẻ</button>
+                        </div>
+                    </div>
+
+                    ${curCard ? `
+                        <div class="flashcard-box ${state.fcFlipped ? 'flipped' : ''}" id="fcFlipBox" role="button" tabindex="0" aria-label="Nhấn để lật thẻ">
+                            <span class="badge ${state.fcFlipped ? 'badge-green' : 'badge-blue'}">${state.fcFlipped ? 'Đáp án / Giải thích' : 'Câu hỏi / Khái niệm'} · ${esc(curCard.courseName || 'Chung')}</span>
+                            <div class="fc-text">${esc(state.fcFlipped ? curCard.back : curCard.front)}</div>
+                            <div class="xs muted">${(state.fcIndex % reviewPool.length) + 1} / ${reviewPool.length} · Chạm vào thẻ để lật</div>
+                        </div>
+                        <div class="row" style="justify-content:center;gap:8px;">
+                            <button type="button" class="btn btn-outline" id="btnFcFlip">${icon('refresh-cw')} Lật đáp án</button>
+                            <button type="button" class="btn btn-danger" id="btnFcAgain">${icon('x')} Chưa nhớ</button>
+                            <button type="button" class="btn btn-success" id="btnFcKnow">${icon('check')} Đã thuộc!</button>
+                        </div>
+                    ` : `
+                        <div class="empty-state" style="padding:20px;">
+                            <div class="empty-icon">${icon('layers')}</div>
+                            <h4>${totalInDeck && state.fcOnlyUnmastered ? 'Tuyệt vời! Bạn đã thuộc hết bộ thẻ này!' : 'Chưa có thẻ ghi nhớ nào'}</h4>
+                            <p>Thêm từng thẻ hoặc nhập nhanh danh sách <code>Câu hỏi | Đáp án</code> bên dưới để ôn thi chủ động.</p>
+                        </div>
+                    `}
+                </div>
+
+                <div class="card stack" style="margin-bottom:14px;">
+                    <div class="row-between">
+                        <div class="fw-800">Thêm thẻ ghi nhớ mới</div>
+                        <button type="button" class="btn btn-soft btn-sm" id="btnFcToggleBatch">${state.fcShowBatch ? 'Ẩn nhập nhanh' : 'Nhập nhanh nhiều thẻ'}</button>
+                    </div>
+                    <form id="fcAddForm" class="stack" style="gap:10px;">
+                        <div class="form-grid">
+                            <div class="field"><label>Môn học</label>
+                                <select class="select" id="fcNewDeck">
+                                    <option value="chung">Tự học chung</option>
+                                    ${semCourses.map((c) => `<option value="${esc(c.courseKey)}" ${state.fcDeck === c.courseKey ? 'selected' : ''}>${esc(c.courseName)}</option>`).join('')}
+                                </select>
+                            </div>
+                            <div class="field"><label>Mặt trước (Câu hỏi / Khái niệm) *</label><input class="input" id="fcFront" required placeholder="Vd: Độ phức tạp tìm kiếm nhị phân?" /></div>
+                            <div class="field" style="grid-column:1/-1;"><label>Mặt sau (Đáp án / Công thức) *</label><input class="input" id="fcBack" required placeholder="Vd: O(log n) trên mảng đã sắp xếp" /></div>
+                        </div>
+                        <button type="submit" class="btn btn-primary btn-sm" style="align-self:flex-start;">${icon('plus')} Thêm thẻ</button>
+                    </form>
+                    ${state.fcShowBatch ? `
+                        <div class="stack" style="padding-top:10px;border-top:1px solid var(--border);gap:8px;">
+                            <div class="xs muted">Mỗi dòng nhập 1 cặp theo dạng <strong>Câu hỏi | Đáp án</strong>:</div>
+                            <textarea class="textarea" id="fcBatchText" rows="4" placeholder="Khái niệm A | Đáp án A&#10;Khái niệm B | Đáp án B"></textarea>
+                            <button type="button" class="btn btn-success btn-sm" id="btnFcBatchSave" style="align-self:flex-start;">${icon('download')} Nhập hàng loạt</button>
+                        </div>
+                    ` : ''}
+                </div>
+
+                ${filtered.length ? `
+                    <div class="card">
+                        <div class="card-title"><span>Danh sách thẻ (${filtered.length})</span></div>
+                        <div class="stack" style="gap:8px;">
+                            ${filtered.map((f) => `
+                                <div class="row-between" style="border:1px solid var(--border);border-radius:12px;padding:8px 12px;gap:8px;">
+                                    <div style="min-width:0;flex:1;">
+                                        <div class="fw-700 small">${esc(f.front)}</div>
+                                        <div class="xs muted">${esc(f.back)}</div>
+                                    </div>
+                                    <div class="row" style="gap:6px;flex-shrink:0;">
+                                        <span class="badge ${f.mastered ? 'badge-green' : 'badge-muted'}">${f.mastered ? 'Đã thuộc' : 'Cần ôn'}</span>
+                                        <button type="button" class="btn btn-outline btn-sm btn-icon" data-del-fc="${esc(f.cardId)}" aria-label="Xóa thẻ">${icon('trash-2')}</button>
+                                    </div>
+                                </div>
+                            `).join('')}
+                        </div>
+                    </div>
+                ` : ''}
+            `;
+            renderIcons(body);
+
+            body.querySelector('#fcDeckSel').onchange = (e) => {
+                state.fcDeck = e.target.value;
+                state.fcIndex = 0;
+                state.fcFlipped = false;
+                paint();
+            };
+            body.querySelector('#chkFcUnmastered').onchange = (e) => {
+                state.fcOnlyUnmastered = e.target.checked;
+                state.fcIndex = 0;
+                state.fcFlipped = false;
+                paint();
+            };
+            body.querySelector('#btnFcShuffle').onclick = () => {
+                const ids = filtered.map((f) => f.cardId);
+                for (let i = ids.length - 1; i > 0; i--) {
+                    const j = Math.floor(Math.random() * (i + 1));
+                    [ids[i], ids[j]] = [ids[j], ids[i]];
+                }
+                state.fcShuffledIds = ids;
+                state.fcIndex = 0;
+                state.fcFlipped = false;
+                toast('Đã trộn thứ tự bộ thẻ!', 'info', 2000, { force: true });
+                paint();
+            };
+            const flipAction = () => { state.fcFlipped = !state.fcFlipped; paint(); };
+            body.querySelector('#fcFlipBox')?.addEventListener('click', flipAction);
+            body.querySelector('#btnFcFlip')?.addEventListener('click', flipAction);
+            const markCard = async (isMastered) => {
+                if (!curCard) return;
+                await putItem('flashcards', {
+                    ...curCard,
+                    mastered: isMastered,
+                    reviewCount: (Number(curCard.reviewCount) || 0) + 1,
+                    lastReviewedAt: new Date().toISOString(),
+                });
+                state.fcFlipped = false;
+                state.fcIndex += 1;
+                paint();
+            };
+            body.querySelector('#btnFcAgain')?.addEventListener('click', () => markCard(false));
+            body.querySelector('#btnFcKnow')?.addEventListener('click', () => markCard(true));
+            body.querySelector('#btnFcToggleBatch').onclick = () => { state.fcShowBatch = !state.fcShowBatch; paint(); };
+            body.querySelector('#fcAddForm').onsubmit = async (ev) => {
+                ev.preventDefault();
+                const deckKey = body.querySelector('#fcNewDeck').value;
+                const deckName = deckNames.get(deckKey) || 'Tự học chung';
+                await putItem('flashcards', {
+                    cardId: uid('fc'),
+                    courseKey: deckKey,
+                    courseName: deckName,
+                    front: body.querySelector('#fcFront').value.trim(),
+                    back: body.querySelector('#fcBack').value.trim(),
+                    mastered: false,
+                    reviewCount: 0,
+                    createdAt: new Date().toISOString(),
+                });
+                toast('Đã thêm thẻ ghi nhớ!', 'success');
+                paint();
+            };
+            body.querySelector('#btnFcBatchSave')?.addEventListener('click', async () => {
+                const raw = body.querySelector('#fcBatchText').value || '';
+                const deckKey = body.querySelector('#fcNewDeck').value;
+                const deckName = deckNames.get(deckKey) || 'Tự học chung';
+                const lines = raw.split('\n').map((l) => l.trim()).filter((l) => l.includes('|'));
+                if (!lines.length) {
+                    toast('Chưa có dòng hợp lệ (dùng dấu | để tách câu hỏi và đáp án).', 'warning');
+                    return;
+                }
+                for (const ln of lines) {
+                    const [front, ...rest] = ln.split('|');
+                    const back = rest.join('|').trim();
+                    if (!front.trim() || !back) continue;
+                    await putItem('flashcards', {
+                        cardId: uid('fc'),
+                        courseKey: deckKey,
+                        courseName: deckName,
+                        front: front.trim(),
+                        back,
+                        mastered: false,
+                        reviewCount: 0,
+                        createdAt: new Date().toISOString(),
+                    });
+                }
+                state.fcShowBatch = false;
+                toast(`Đã nhập ${lines.length} thẻ ghi nhớ!`, 'success');
+                paint();
+            });
+            body.querySelectorAll('[data-del-fc]').forEach((btn) => {
+                btn.onclick = async () => {
+                    await deleteItem('flashcards', btn.dataset.delFc);
+                    toast('Đã xóa thẻ', 'success');
+                    paint();
+                };
+            });
             return;
         }
 

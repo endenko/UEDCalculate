@@ -19,6 +19,8 @@
     { "name": "Quét OCR", "short_name": "OCR", "url": "/#ocr" },
     { "name": "Thời khóa biểu", "short_name": "Lịch học", "url": "/#timetable" },
     { "name": "Lịch thi & Hạn", "short_name": "Lịch thi", "url": "/#exams" },
-    { "name": "Bảng điểm", "short_name": "Bảng điểm", "url": "/#grades" }
+    { "name": "Bảng điểm", "short_name": "Bảng điểm", "url": "/#grades" },
+    { "name": "Tự học 40-20", "short_name": "Tự học", "url": "/#study" },
+    { "name": "Bản đồ UED", "short_name": "Bản đồ", "url": "/#campus" }
   ]
 }
