@@ -151,35 +151,47 @@ class _LocalMongoCollection:
         self._docs: list[dict] = []
         self._lock = threading.Lock()
         self._unique_keys: list[tuple[str, ...]] = []
+        self._unique_sets: dict[tuple[str, ...], set[tuple]] = {}
 
     def create_index(self, keys, unique: bool = False, **_kwargs):
         if unique:
             fields = tuple(k for k, _d in (keys if isinstance(keys, list) else [(keys, 1)]))
             if fields and fields not in self._unique_keys:
                 self._unique_keys.append(fields)
+                self._unique_sets[fields] = {tuple(d.get(f) for f in fields) for d in self._docs}
         return "local_index"
 
-    def _matches_unique(self, existing: dict, candidate: dict) -> bool:
+    def _matches_unique(self, candidate: dict) -> bool:
         for fields in self._unique_keys:
-            if all(existing.get(f) == candidate.get(f) for f in fields):
+            key = tuple(candidate.get(f) for f in fields)
+            if key in self._unique_sets[fields]:
                 return True
         return False
+
+    def _record_unique(self, candidate: dict) -> None:
+        for fields in self._unique_keys:
+            self._unique_sets[fields].add(tuple(candidate.get(f) for f in fields))
 
     def delete_many(self, flt: dict | None = None):
         with self._lock:
             before = len(self._docs)
             if not flt:
                 self._docs.clear()
+                for fields in self._unique_keys:
+                    self._unique_sets[fields].clear()
             else:
                 self._docs = [d for d in self._docs if not _match_filter(d, flt)]
+                for fields in self._unique_keys:
+                    self._unique_sets[fields] = {tuple(d.get(f) for f in fields) for d in self._docs}
             return type("DeleteResult", (), {"deleted_count": before - len(self._docs)})()
 
     def insert_one(self, doc: dict):
         with self._lock:
             item = copy.deepcopy(doc)
-            if any(self._matches_unique(e, item) for e in self._docs):
+            if self._matches_unique(item):
                 raise pymongo.errors.DuplicateKeyError(f"Duplicate key in local collection '{self.name}'")
             self._docs.append(item)
+            self._record_unique(item)
             return type("InsertOneResult", (), {"inserted_id": item.get("_id")})()
 
     def insert_many(self, docs: list[dict], ordered: bool = True):
@@ -187,11 +199,12 @@ class _LocalMongoCollection:
             count = 0
             for doc in docs:
                 item = copy.deepcopy(doc)
-                if any(self._matches_unique(e, item) for e in self._docs):
+                if self._matches_unique(item):
                     if ordered:
                         raise pymongo.errors.DuplicateKeyError(f"Duplicate key in local collection '{self.name}'")
                     continue
                 self._docs.append(item)
+                self._record_unique(item)
                 count += 1
             return type("InsertManyResult", (), {"inserted_count": count})()
 
@@ -209,6 +222,7 @@ class _LocalMongoCollection:
                 if "$set" in update:
                     new_doc.update(copy.deepcopy(update["$set"]))
                 self._docs.append(new_doc)
+                self._record_unique(new_doc)
                 return type("UpdateResult", (), {"matched_count": 0, "modified_count": 1})()
             return type("UpdateResult", (), {"matched_count": 0, "modified_count": 0})()
 
