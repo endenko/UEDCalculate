@@ -8,6 +8,7 @@ import {
     toMinutes, vnDayFromDate, weekdayLabel,
 } from '../calc-engine.js';
 import { esc, formatCountdown, icon, renderIcons, semesterFullLabel } from '../ui.js';
+import { decodeUedRoom } from '../ued-campus.js';
 
 let miniChart = null;
 
@@ -136,8 +137,9 @@ export async function renderDashboard(container, navigate) {
                     </div>
                     <div style="font-size:21px;font-weight:800;margin:2px 0;line-height:1.2;">${esc(activeClass.courseName)}</div>
                     <div class="small fw-600 tabular">
-                        ${activeClass.periods?.length ? `Tiết ${activeClass.periods[0]}–${activeClass.periods[activeClass.periods.length - 1]} · ` : ''}${esc(activeClass.startTime)}–${esc(activeClass.endTime)} · ${esc(activeClass.classroom || 'Chưa rõ phòng')}
+                        ${activeClass.periods?.length ? `Tiết ${activeClass.periods[0]}–${activeClass.periods[activeClass.periods.length - 1]} · ` : ''}${esc(activeClass.startTime)}–${esc(activeClass.endTime)} · ${activeClass.classroom ? `<button type="button" style="background:rgba(24,34,48,0.12);border:none;border-radius:8px;padding:2px 7px;font-weight:800;cursor:pointer;color:#182230;" data-nav="campus" data-room="${esc(activeClass.classroom)}">${esc(activeClass.classroom)} ↗</button>` : 'Chưa rõ phòng'}
                     </div>
+                    ${activeClass.classroom ? (() => { const d = decodeUedRoom(activeClass.classroom); return d.matched ? `<div class="xs fw-600" style="opacity:0.85;margin-top:2px;">${esc(d.summary)}</div>` : ''; })() : ''}
                     <div class="xs" style="opacity:0.8;margin-top:2px;">${esc(activeClass.classType || 'Lý thuyết')}${activeClass.lecturer ? ` · ${esc(activeClass.lecturer)}` : ''}</div>
                 </div>
                 <div class="countdown-ring">
@@ -208,6 +210,7 @@ export async function renderDashboard(container, navigate) {
                 <button class="quick-btn" data-nav="grades" data-add="course"><span class="quick-icon green">${icon('plus-circle')}</span>Thêm môn học</button>
                 <button class="quick-btn" data-nav="exams" data-add="exam"><span class="quick-icon red">${icon('calendar-check')}</span>Thêm lịch thi</button>
                 <button class="quick-btn" data-nav="study"><span class="quick-icon orange">${icon('timer')}</span>Tự học${todayStudyMins > 0 ? ` (${todayStudyMins}p)` : ''}</button>
+                <button class="quick-btn" data-nav="campus"><span class="quick-icon">${icon('map-pin')}</span>Bản đồ UED</button>
             </div>
             ${riskyAtt.length ? `
                 <div class="error-strip" style="margin-top:12px;cursor:pointer;" data-nav="study" data-study-tab="attendance">
@@ -312,6 +315,7 @@ export async function renderDashboard(container, navigate) {
             if (el.dataset.ocr) params.type = el.dataset.ocr;
             if (el.dataset.add) params.add = el.dataset.add;
             if (el.dataset.studyTab) params.tab = el.dataset.studyTab;
+            if (el.dataset.room) params.room = el.dataset.room;
             navigate(route, params);
         });
     });

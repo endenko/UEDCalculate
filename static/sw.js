@@ -1,5 +1,5 @@
 /* UED Calculate Service Worker v3 — offline-first app shell + deduplicated local reminders */
-const CACHE = 'ued-calculate-static-v7';
+const CACHE = 'ued-calculate-static-v8';
 const PRECACHE = [
     '/',
     '/offline.html',
@@ -7,6 +7,7 @@ const PRECACHE = [
     '/static/css/ued-calculate.css',
     '/static/app/db.js',
     '/static/app/calc-engine.js',
+    '/static/app/ued-campus.js',
     '/static/app/backup.js',
     '/static/app/ui.js',
     '/static/app/image-editor.js',
@@ -21,6 +22,7 @@ const PRECACHE = [
     '/static/app/views/catalog.js',
     '/static/app/views/reminders.js',
     '/static/app/views/study-hub.js',
+    '/static/app/views/campus-map.js',
     '/static/app/views/settings.js',
     '/static/app/main.js',
     '/static/vendor/chart.umd.min.js',
@@ -66,15 +68,22 @@ self.addEventListener('notificationclick', (event) => {
 let reminderItems = [];
 const firedKeys = new Set();
 let reminderTimer = null;
+let focusLockUntil = 0;
+let focusAllowUrgent = true;
 
 function armReminders() {
     if (reminderTimer) clearTimeout(reminderTimer);
     const now = Date.now();
+    const locked = now < focusLockUntil;
     let next = null;
     for (const item of reminderItems) {
         const key = `${item.id || item.title}::${item.at}::${item.lead}`;
         const due = item.at - item.lead;
         if (due <= now && now - due < 180000 && !firedKeys.has(key)) {
+            if (locked && !(focusAllowUrgent && item.urgent)) {
+                if (next === null || focusLockUntil + 500 < next) next = focusLockUntil + 500;
+                continue;
+            }
             firedKeys.add(key);
             self.registration.showNotification(item.title, {
                 body: item.body || '',
@@ -96,6 +105,10 @@ self.addEventListener('message', (event) => {
     if (!event.data) return;
     if (event.data.type === 'reminders') {
         reminderItems = Array.isArray(event.data.items) ? event.data.items : [];
+        armReminders();
+    } else if (event.data.type === 'focus_lock') {
+        focusLockUntil = event.data.active ? (Number(event.data.until) || (Date.now() + 3600000)) : 0;
+        focusAllowUrgent = event.data.allowUrgent !== false;
         armReminders();
     } else if (event.data.type === 'skipWaiting') {
         self.skipWaiting();

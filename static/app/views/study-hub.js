@@ -8,24 +8,144 @@
  */
 import { deleteItem, getAll, getCurrentSemester, putItem, uid } from '../db.js';
 import { formatVnNumber } from '../calc-engine.js';
-import { confirmDialog, esc, formatCountdown, icon, renderIcons, semesterShortLabel, toast } from '../ui.js';
+import { confirmDialog, esc, formatCountdown, icon, renderIcons, semesterShortLabel, setFocusLock, toast } from '../ui.js';
 
 const PRESETS = [
-    { min: 25, label: '25p Pomodoro' },
-    { min: 50, label: '50p Deep Work' },
-    { min: 15, label: '15p Ôn nhanh' },
+    { id: '40_20', work: 40, brk: 20, label: '40/20 Học sâu' },
+    { id: '25_5', work: 25, brk: 5, label: '25/5 Pomodoro' },
+    { id: '45_15', work: 45, brk: 15, label: '45/15 Chuẩn tiết' },
+    { id: '50_10', work: 50, brk: 10, label: '50/10 Deep Work' },
+    { id: 'custom', work: 40, brk: 20, label: 'Tùy chỉnh' },
 ];
 
-// Persistent timer state across route transitions during the session
+const AMBIENT_MODES = [
+    { id: 'off', label: 'Tắt âm nền' },
+    { id: 'rain', label: 'Tiếng mưa nhẹ' },
+    { id: 'brown', label: 'Sóng nâu (Brown Noise)' },
+    { id: 'library', label: 'Âm nền thư viện' },
+];
+
+// Persistent timer + Focus Lock + ambient engine across route transitions
 const timerState = {
-    presetMin: 25,
-    remainingSec: 25 * 60,
+    presetId: '40_20',
+    workMin: 40,
+    breakMin: 20,
+    phase: 'work', // work | break
+    remainingSec: 40 * 60,
     running: false,
     intervalId: null,
+    autoCycle: true,
+    focusLock: true,
+    allowUrgent: true,
+    dailyGoalCycles: 4,
+    distractions: 0,
+    fullscreenOpen: false,
+    wakeLock: null,
     selectedCourseKey: '',
     customTopic: '',
     soundOn: true,
+    ambientMode: 'off',
+    ambientVol: 0.3,
 };
+
+let ambientCtx = null;
+let ambientSource = null;
+let ambientGain = null;
+let visListenerBound = false;
+
+function stopAmbient() {
+    try { if (ambientSource) { ambientSource.stop(); ambientSource.disconnect(); } } catch (_e) { /* ignore */ }
+    ambientSource = null;
+    if (ambientCtx && ambientCtx.state !== 'closed') {
+        ambientCtx.close().catch(() => {});
+    }
+    ambientCtx = null;
+    ambientGain = null;
+}
+
+function startAmbient(mode, volume = 0.3) {
+    stopAmbient();
+    if (!mode || mode === 'off') return;
+    try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return;
+        ambientCtx = new Ctx();
+        const len = ambientCtx.sampleRate * 3;
+        const buffer = ambientCtx.createBuffer(1, len, ambientCtx.sampleRate);
+        const data = buffer.getChannelData(0);
+        let lastOut = 0;
+        for (let i = 0; i < len; i++) {
+            const white = Math.random() * 2 - 1;
+            if (mode === 'brown' || mode === 'library') {
+                data[i] = (lastOut + 0.02 * white) / 1.02;
+                lastOut = data[i];
+                data[i] *= mode === 'library' ? 2.4 : 3.2;
+            } else {
+                // rain: slightly shaped pink-ish noise
+                data[i] = (lastOut + 0.08 * white) / 1.08;
+                lastOut = data[i];
+                data[i] *= 1.8;
+            }
+        }
+        const src = ambientCtx.createBufferSource();
+        src.buffer = buffer;
+        src.loop = true;
+
+        const filter = ambientCtx.createBiquadFilter();
+        if (mode === 'rain') {
+            filter.type = 'bandpass';
+            filter.frequency.value = 1100;
+            filter.Q.value = 0.55;
+        } else if (mode === 'library') {
+            filter.type = 'lowpass';
+            filter.frequency.value = 320;
+        } else {
+            filter.type = 'lowpass';
+            filter.frequency.value = 500;
+        }
+
+        const gain = ambientCtx.createGain();
+        gain.gain.value = Math.max(0, Math.min(1, volume)) * 0.35;
+        src.connect(filter);
+        filter.connect(gain);
+        gain.connect(ambientCtx.destination);
+        src.start();
+        ambientSource = src;
+        ambientGain = gain;
+    } catch (_e) { /* audio blocked */ }
+}
+
+function updateAmbientVol(v) {
+    timerState.ambientVol = Math.max(0, Math.min(1, Number(v) || 0));
+    if (ambientGain && ambientCtx) {
+        ambientGain.gain.setValueAtTime(timerState.ambientVol * 0.35, ambientCtx.currentTime);
+    }
+}
+
+function currentPhaseTotalMin() {
+    return timerState.phase === 'work' ? timerState.workMin : timerState.breakMin;
+}
+
+function computeFocusScore() {
+    return Math.max(0, 100 - timerState.distractions * 10);
+}
+
+async function releaseWakeLock() {
+    try {
+        if (timerState.wakeLock) {
+            await timerState.wakeLock.release();
+            timerState.wakeLock = null;
+        }
+    } catch (_e) { /* ignore */ }
+}
+
+async function acquireWakeLock() {
+    try {
+        if ('wakeLock' in navigator && !timerState.wakeLock) {
+            timerState.wakeLock = await navigator.wakeLock.request('screen');
+        }
+    } catch (_e) { /* unsupported or denied */ }
+}
 
 function playGentleBeep() {
     try {
@@ -95,12 +215,70 @@ export async function renderStudyHub(container, navigate, params = {}) {
         expandedCourseKey: params.courseCode || '',
     };
 
-    function clearTicker() {
+    function clearTicker(unlockFocus = true) {
         if (timerState.intervalId) {
             clearInterval(timerState.intervalId);
             timerState.intervalId = null;
         }
         timerState.running = false;
+        stopAmbient();
+        releaseWakeLock();
+        if (unlockFocus) setFocusLock(false);
+    }
+
+    function ensureVisibilityGuard() {
+        if (visListenerBound) return;
+        visListenerBound = true;
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden && timerState.running && timerState.phase === 'work') {
+                timerState.distractions += 1;
+                const scEl = document.getElementById('pomoFocusScore');
+                if (scEl) scEl.textContent = `Điểm tập trung: ${computeFocusScore()}% (${timerState.distractions} lần rời tab)`;
+                const foSc = document.getElementById('foScore');
+                if (foSc) foSc.textContent = `Tập trung: ${computeFocusScore()}% · Rời tab: ${timerState.distractions}`;
+            }
+        });
+    }
+
+    function closeFullscreenOverlay() {
+        timerState.fullscreenOpen = false;
+        document.getElementById('uedFocusOverlay')?.remove();
+        if (document.fullscreenElement) {
+            document.exitFullscreen?.().catch(() => {});
+        }
+    }
+
+    function openFullscreenOverlay() {
+        closeFullscreenOverlay();
+        timerState.fullscreenOpen = true;
+        const ov = document.createElement('div');
+        ov.id = 'uedFocusOverlay';
+        ov.className = 'focus-overlay';
+        const phaseLbl = timerState.phase === 'work'
+            ? `ĐANG HỌC · ${timerState.workMin}/${timerState.breakMin}`
+            : `NGHỈ GIẢI LAO · ${timerState.breakMin} phút`;
+        ov.innerHTML = `
+            <div class="fo-phase" id="foPhase">${icon(timerState.phase === 'work' ? 'shield' : 'coffee')} ${phaseLbl}</div>
+            <div class="fo-clock" id="foClock">${formatClock(timerState.remainingSec)}</div>
+            <div class="small" style="opacity:0.9;">${esc(timerState.customTopic || 'Tập trung sâu — UED Calculate')}</div>
+            <div class="xs" id="foScore" style="color:#FFE45C;font-weight:700;">Tập trung: ${computeFocusScore()}% · Rời tab: ${timerState.distractions}</div>
+            <div class="row" style="justify-content:center;gap:10px;margin-top:8px;">
+                <button type="button" class="btn ${timerState.running ? 'btn-yellow' : 'btn-primary'}" id="foToggle">${icon(timerState.running ? 'pause' : 'play')} ${timerState.running ? 'Tạm dừng' : 'Bắt đầu'}</button>
+                <button type="button" class="btn btn-outline" id="foExit" style="background:rgba(255,255,255,0.14);color:#FFF;border-color:rgba(255,255,255,0.3);">${icon('minimize-2')} Thoát toàn màn hình</button>
+            </div>
+        `;
+        document.body.appendChild(ov);
+        renderIcons(ov);
+        if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
+            document.documentElement.requestFullscreen().catch(() => {});
+        }
+        ov.querySelector('#foToggle').onclick = () => {
+            if (timerState.running) clearTicker(true);
+            else startTicker();
+            openFullscreenOverlay();
+            paint();
+        };
+        ov.querySelector('#foExit').onclick = () => closeFullscreenOverlay();
     }
 
     async function discoverSemesterCourses(semId) {
@@ -134,37 +312,71 @@ export async function renderStudyHub(container, navigate, params = {}) {
             courseCode: picked?.courseCode || '',
             courseName,
             durationMin: Math.max(1, Math.round(durationMin)),
-            mode: `pomodoro_${timerState.presetMin}`,
+            mode: timerState.presetId,
+            preset: `${timerState.workMin}/${timerState.breakMin}`,
+            focusScore: computeFocusScore(),
+            distractions: timerState.distractions,
+            focusLocked: timerState.focusLock,
             note: '',
             completedAt: new Date().toISOString(),
         });
-        toast(`Đã lưu ${Math.round(durationMin)} phút tự học: ${courseName}!`, 'success');
+        toast(`Đã lưu ${Math.round(durationMin)} phút tự học: ${courseName}!`, 'success', 3200, { force: true });
     }
 
     function updateRingDom() {
         const clockEl = container.querySelector('#pomoClock');
         const arcEl = container.querySelector('#pomoArc');
+        const foClock = document.getElementById('foClock');
+        const formatted = formatClock(timerState.remainingSec);
+        if (foClock) foClock.textContent = formatted;
         if (!clockEl || !arcEl) return;
-        const total = Math.max(1, timerState.presetMin * 60);
+        const total = Math.max(1, currentPhaseTotalMin() * 60);
         const frac = Math.max(0, Math.min(1, timerState.remainingSec / total));
         const circ = 2 * Math.PI * 82;
-        clockEl.textContent = formatClock(timerState.remainingSec);
+        clockEl.textContent = formatted;
         arcEl.setAttribute('stroke-dashoffset', String(circ * (1 - frac)));
+        arcEl.setAttribute('stroke', timerState.phase === 'work' ? 'var(--blue)' : 'var(--green)');
     }
 
     function startTicker() {
         if (timerState.running) return;
+        ensureVisibilityGuard();
         timerState.running = true;
+        if (timerState.phase === 'work' && timerState.focusLock) {
+            setFocusLock(true, Date.now() + timerState.remainingSec * 1000, timerState.allowUrgent);
+        } else {
+            setFocusLock(false);
+        }
+        if (timerState.ambientMode !== 'off') {
+            startAmbient(timerState.ambientMode, timerState.ambientVol);
+        }
+        acquireWakeLock();
         timerState.intervalId = setInterval(async () => {
             timerState.remainingSec -= 1;
             if (timerState.remainingSec <= 0) {
-                clearTicker();
+                const finishedPhase = timerState.phase;
+                clearTicker(true);
                 timerState.remainingSec = 0;
                 updateRingDom();
                 if (timerState.soundOn) playGentleBeep();
-                await logStudySession(timerState.presetMin);
-                timerState.remainingSec = timerState.presetMin * 60;
+                if (finishedPhase === 'work') {
+                    await logStudySession(timerState.workMin);
+                    timerState.distractions = 0;
+                    if (timerState.autoCycle) {
+                        timerState.phase = 'break';
+                        timerState.remainingSec = timerState.breakMin * 60;
+                        paint();
+                        if (timerState.fullscreenOpen) openFullscreenOverlay();
+                        startTicker();
+                        return;
+                    }
+                } else {
+                    toast('Hết giờ nghỉ giải lao — sẵn sàng cho vòng học tiếp theo!', 'success', 4000, { force: true });
+                    timerState.phase = 'work';
+                    timerState.remainingSec = timerState.workMin * 60;
+                }
                 paint();
+                if (timerState.fullscreenOpen) openFullscreenOverlay();
                 return;
             }
             updateRingDom();
@@ -223,12 +435,14 @@ export async function renderStudyHub(container, navigate, params = {}) {
 
         const body = container.querySelector('#studyTabBody');
 
-        // ── TAB 1: POMODORO & STUDY LOG ───────────────────────────
+        // ── TAB 1: DEEP FOCUS 40-20, FOCUS LOCK & STUDY LOG ──────
         if (state.tab === 'pomodoro') {
             const circ = 2 * Math.PI * 82;
-            const total = Math.max(1, timerState.presetMin * 60);
+            const total = Math.max(1, currentPhaseTotalMin() * 60);
             const frac = Math.max(0, Math.min(1, timerState.remainingSec / total));
             const sortedSessions = [...sessions].sort((a, b) => String(b.completedAt || '').localeCompare(String(a.completedAt || '')));
+            const todayCycles = sessions.filter((s) => String(s.completedAt || '').slice(0, 10) === today).length;
+            const goalPct = Math.min(100, Math.round((todayCycles / Math.max(1, timerState.dailyGoalCycles)) * 100));
             const bySubject = new Map();
             sortedSessions.forEach((s) => {
                 const k = s.courseName || 'Tự học chung';
@@ -236,27 +450,53 @@ export async function renderStudyHub(container, navigate, params = {}) {
             });
             const subjectArr = Array.from(bySubject.entries()).sort((a, b) => b[1] - a[1]).slice(0, 5);
             const maxSubMin = Math.max(1, ...subjectArr.map((x) => x[1]));
+            const isLockedNow = timerState.running && timerState.phase === 'work' && timerState.focusLock;
 
             body.innerHTML = `
                 <div class="grid grid-2">
                     <div class="card stack" style="align-items:center;text-align:center;">
                         <div class="row" style="justify-content:center;gap:6px;">
                             ${PRESETS.map((p) => `
-                                <button class="chip ${timerState.presetMin === p.min ? 'active' : ''}" data-preset="${p.min}">${esc(p.label)}</button>
+                                <button class="chip ${timerState.presetId === p.id ? 'active' : ''}" data-preset-id="${p.id}">${esc(p.label)}</button>
                             `).join('')}
                         </div>
+
+                        ${timerState.presetId === 'custom' ? `
+                            <div class="row" style="justify-content:center;gap:10px;">
+                                <label class="xs muted">Học (phút) <input class="input tabular" id="custWorkMin" type="number" min="5" max="120" value="${timerState.workMin}" style="width:72px;padding:5px 8px;" /></label>
+                                <label class="xs muted">Nghỉ (phút) <input class="input tabular" id="custBreakMin" type="number" min="1" max="60" value="${timerState.breakMin}" style="width:72px;padding:5px 8px;" /></label>
+                            </div>
+                        ` : ''}
+
+                        <div class="row" style="justify-content:center;gap:8px;">
+                            <span class="badge ${timerState.phase === 'work' ? 'phase-badge-work' : 'phase-badge-break'}">
+                                ${icon(timerState.phase === 'work' ? 'book-open' : 'coffee')}
+                                ${timerState.phase === 'work' ? `Giai đoạn HỌC (${timerState.workMin}p)` : `Giai đoạn NGHỈ (${timerState.breakMin}p)`}
+                            </span>
+                            ${isLockedNow ? `<span class="focus-lock-pill">${icon('shield')} Đang khóa thông báo</span>` : ''}
+                        </div>
+
+                        ${timerState.phase === 'break' ? `
+                            <div class="ok-strip xs" style="width:100%;justify-content:center;">
+                                Đứng dậy vươn vai, uống nước và nhìn xa 20 giây để mắt được nghỉ nhé!
+                            </div>
+                        ` : ''}
 
                         <div class="pomo-ring-wrap">
                             <svg viewBox="0 0 190 190" class="pomo-svg" aria-label="Đồng hồ tập trung">
                                 <circle cx="95" cy="95" r="82" fill="none" stroke="var(--muted)" stroke-width="11" />
-                                <circle id="pomoArc" cx="95" cy="95" r="82" fill="none" stroke="var(--blue)" stroke-width="11"
+                                <circle id="pomoArc" cx="95" cy="95" r="82" fill="none" stroke="${timerState.phase === 'work' ? 'var(--blue)' : 'var(--green)'}" stroke-width="11"
                                     stroke-linecap="round" transform="rotate(-90 95 95)"
                                     stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${(circ * (1 - frac)).toFixed(2)}" />
                             </svg>
                             <div class="pomo-center">
                                 <div id="pomoClock" class="pomo-clock tabular">${formatClock(timerState.remainingSec)}</div>
-                                <div class="xs muted">${timerState.running ? 'Đang tập trung...' : 'Sẵn sàng'}</div>
+                                <div class="xs muted">${timerState.running ? (timerState.phase === 'work' ? 'Đang học sâu...' : 'Đang nghỉ ngơi...') : 'Sẵn sàng'}</div>
                             </div>
+                        </div>
+
+                        <div class="xs fw-700" id="pomoFocusScore" style="color:${timerState.distractions > 0 ? 'var(--orange)' : 'var(--green)'};">
+                            Điểm tập trung: ${computeFocusScore()}%${timerState.distractions > 0 ? ` (${timerState.distractions} lần rời tab)` : ''}
                         </div>
 
                         <div class="form-grid" style="width:100%;text-align:left;">
@@ -276,13 +516,41 @@ export async function renderStudyHub(container, navigate, params = {}) {
                         <div class="row" style="justify-content:center;gap:8px;">
                             <button class="btn ${timerState.running ? 'btn-yellow' : 'btn-primary'}" id="btnPomoToggle">${icon(timerState.running ? 'pause' : 'play')} ${timerState.running ? 'Tạm dừng' : 'Bắt đầu'}</button>
                             <button class="btn btn-outline" id="btnPomoReset">${icon('rotate-ccw')} Đặt lại</button>
+                            <button class="btn btn-soft" id="btnFullscreenFocus">${icon('maximize-2')} Toàn màn hình</button>
                             <button class="btn btn-success" id="btnPomoLogNow">${icon('check')} Hoàn thành &amp; Lưu</button>
                         </div>
 
-                        <label class="row xs muted" style="cursor:pointer;">
-                            <input type="checkbox" id="chkPomoSound" ${timerState.soundOn ? 'checked' : ''} />
-                            Phát âm báo nhẹ khi hết giờ
-                        </label>
+                        <!-- Focus Lock & Ambient Controls -->
+                        <div class="stack" style="width:100%;text-align:left;background:var(--muted);border-radius:14px;padding:12px;gap:8px;">
+                            <div class="row-between">
+                                <label class="row small fw-700" style="cursor:pointer;">
+                                    <input type="checkbox" id="chkFocusLock" ${timerState.focusLock ? 'checked' : ''} />
+                                    Khóa thông báo khi đang học (Focus Lock)
+                                </label>
+                                <span class="xs muted">Ẩn popup gây xao nhãng</span>
+                            </div>
+                            <label class="row xs muted" style="cursor:pointer;padding-left:20px;">
+                                <input type="checkbox" id="chkAllowUrgent" ${timerState.allowUrgent ? 'checked' : ''} />
+                                Vẫn cho phép nhắc giờ vào lớp &amp; giờ thi khẩn cấp
+                            </label>
+                            <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+                                <label class="row xs muted" style="cursor:pointer;">
+                                    <input type="checkbox" id="chkAutoCycle" ${timerState.autoCycle ? 'checked' : ''} />
+                                    Tự chuyển Học ↔ Nghỉ
+                                </label>
+                                <label class="row xs muted" style="cursor:pointer;">
+                                    <input type="checkbox" id="chkPomoSound" ${timerState.soundOn ? 'checked' : ''} />
+                                    Âm báo hết giờ
+                                </label>
+                            </div>
+                            <div class="row" style="gap:8px;padding-top:6px;border-top:1px solid var(--border);align-items:center;">
+                                <span class="xs fw-700">${icon('volume-2')} Âm nền:</span>
+                                <select class="select" id="ambientMode" style="width:auto;padding:5px 10px;font-size:12.5px;">
+                                    ${AMBIENT_MODES.map((am) => `<option value="${am.id}" ${timerState.ambientMode === am.id ? 'selected' : ''}>${esc(am.label)}</option>`).join('')}
+                                </select>
+                                <input type="range" id="ambientVol" min="0" max="1" step="0.05" value="${timerState.ambientVol}" style="width:90px;" aria-label="Âm lượng âm nền" />
+                            </div>
+                        </div>
                     </div>
 
                     <div class="stack">
@@ -296,9 +564,16 @@ export async function renderStudyHub(container, navigate, params = {}) {
                                 <div class="kpi-val tabular" style="color:var(--green);">${streak}</div>
                             </div>
                             <div class="kpi-card">
-                                <div class="kpi-label">Tổng phiên</div>
-                                <div class="kpi-val tabular">${sessions.length}</div>
+                                <div class="kpi-label">Mục tiêu</div>
+                                <div class="kpi-val tabular">${todayCycles}/${timerState.dailyGoalCycles}</div>
                             </div>
+                        </div>
+                        <div class="card" style="padding:12px 16px;">
+                            <div class="row-between xs" style="margin-bottom:4px;">
+                                <span class="fw-700">Tiến độ vòng học hôm nay</span>
+                                <strong class="tabular">${goalPct}%</strong>
+                            </div>
+                            <div class="progress-track"><div class="progress-fill" style="width:${goalPct}%;background:var(--green);"></div></div>
                         </div>
 
                         <div class="card">
@@ -315,7 +590,7 @@ export async function renderStudyHub(container, navigate, params = {}) {
                                         </div>
                                     `).join('')}
                                 </div>
-                            ` : `<p class="small muted" style="margin:0;">Chưa có phiên tự học nào. Nhấn <strong>Bắt đầu</strong> hoặc <strong>Hoàn thành &amp; Lưu</strong> để ghi nhận.</p>`}
+                            ` : `<p class="small muted" style="margin:0;">Chưa có phiên tự học nào. Chọn chế độ <strong>40/20</strong> và nhấn <strong>Bắt đầu</strong> để vào học sâu.</p>`}
                         </div>
 
                         <div class="card">
@@ -326,7 +601,7 @@ export async function renderStudyHub(container, navigate, params = {}) {
                                         <div class="row-between" style="border:1px solid var(--border);border-radius:12px;padding:8px 12px;">
                                             <div>
                                                 <div class="fw-700 small">${esc(s.courseName)}</div>
-                                                <div class="xs muted tabular">${esc((s.completedAt || '').replace('T', ' ').slice(0, 16))} · <strong>${s.durationMin} phút</strong></div>
+                                                <div class="xs muted tabular">${esc((s.completedAt || '').replace('T', ' ').slice(0, 16))} · <strong>${s.durationMin} phút</strong>${s.preset ? ` (${esc(s.preset)})` : ''}${s.focusScore != null ? ` · Tập trung ${s.focusScore}%` : ''}</div>
                                             </div>
                                             <button class="btn btn-outline btn-sm btn-icon" data-del-ss="${esc(s.sessionId)}" aria-label="Xóa phiên">${icon('trash-2')}</button>
                                         </div>
@@ -339,41 +614,91 @@ export async function renderStudyHub(container, navigate, params = {}) {
             `;
             renderIcons(body);
 
-            body.querySelectorAll('[data-preset]').forEach((btn) => {
+            body.querySelectorAll('[data-preset-id]').forEach((btn) => {
                 btn.onclick = () => {
-                    clearTicker();
-                    timerState.presetMin = Number(btn.dataset.preset);
-                    timerState.remainingSec = timerState.presetMin * 60;
+                    const p = PRESETS.find((x) => x.id === btn.dataset.presetId);
+                    if (!p) return;
+                    clearTicker(true);
+                    timerState.presetId = p.id;
+                    if (p.id !== 'custom') {
+                        timerState.workMin = p.work;
+                        timerState.breakMin = p.brk;
+                    }
+                    timerState.phase = 'work';
+                    timerState.distractions = 0;
+                    timerState.remainingSec = timerState.workMin * 60;
                     paint();
                 };
             });
+            const cw = body.querySelector('#custWorkMin');
+            if (cw) {
+                cw.onchange = () => {
+                    timerState.workMin = Math.max(5, Math.min(120, Number(cw.value) || 40));
+                    if (timerState.phase === 'work' && !timerState.running) timerState.remainingSec = timerState.workMin * 60;
+                    paint();
+                };
+            }
+            const cb = body.querySelector('#custBreakMin');
+            if (cb) {
+                cb.onchange = () => {
+                    timerState.breakMin = Math.max(1, Math.min(60, Number(cb.value) || 20));
+                    if (timerState.phase === 'break' && !timerState.running) timerState.remainingSec = timerState.breakMin * 60;
+                    paint();
+                };
+            }
             body.querySelector('#pomoCourse').onchange = (e) => { timerState.selectedCourseKey = e.target.value; };
             body.querySelector('#pomoTopic').oninput = (e) => { timerState.customTopic = e.target.value; };
+            body.querySelector('#chkFocusLock').onchange = (e) => {
+                timerState.focusLock = e.target.checked;
+                if (timerState.running && timerState.phase === 'work') {
+                    setFocusLock(timerState.focusLock, Date.now() + timerState.remainingSec * 1000, timerState.allowUrgent);
+                }
+                paint();
+            };
+            body.querySelector('#chkAllowUrgent').onchange = (e) => {
+                timerState.allowUrgent = e.target.checked;
+                if (timerState.running && timerState.phase === 'work' && timerState.focusLock) {
+                    setFocusLock(true, Date.now() + timerState.remainingSec * 1000, timerState.allowUrgent);
+                }
+            };
+            body.querySelector('#chkAutoCycle').onchange = (e) => { timerState.autoCycle = e.target.checked; };
             body.querySelector('#chkPomoSound').onchange = (e) => { timerState.soundOn = e.target.checked; };
+            body.querySelector('#ambientMode').onchange = (e) => {
+                timerState.ambientMode = e.target.value;
+                if (timerState.ambientMode === 'off') stopAmbient();
+                else if (timerState.running) startAmbient(timerState.ambientMode, timerState.ambientVol);
+            };
+            body.querySelector('#ambientVol').oninput = (e) => updateAmbientVol(e.target.value);
+            body.querySelector('#btnFullscreenFocus').onclick = () => openFullscreenOverlay();
             body.querySelector('#btnPomoToggle').onclick = () => {
-                if (timerState.running) clearTicker();
+                if (timerState.running) clearTicker(true);
                 else startTicker();
                 paint();
             };
             body.querySelector('#btnPomoReset').onclick = () => {
-                clearTicker();
-                timerState.remainingSec = timerState.presetMin * 60;
+                clearTicker(true);
+                timerState.phase = 'work';
+                timerState.distractions = 0;
+                timerState.remainingSec = timerState.workMin * 60;
                 paint();
             };
             body.querySelector('#btnPomoLogNow').onclick = async () => {
-                const elapsedSec = Math.max(60, timerState.presetMin * 60 - timerState.remainingSec);
-                const minsToSave = timerState.remainingSec === timerState.presetMin * 60
-                    ? timerState.presetMin
-                    : Math.max(1, Math.round(elapsedSec / 60));
-                clearTicker();
+                const totalSec = timerState.workMin * 60;
+                const elapsedSec = Math.max(60, totalSec - timerState.remainingSec);
+                const minsToSave = (timerState.phase === 'work' && timerState.remainingSec < totalSec)
+                    ? Math.max(1, Math.round(elapsedSec / 60))
+                    : timerState.workMin;
+                clearTicker(true);
                 await logStudySession(minsToSave);
-                timerState.remainingSec = timerState.presetMin * 60;
+                timerState.phase = 'work';
+                timerState.distractions = 0;
+                timerState.remainingSec = timerState.workMin * 60;
                 paint();
             };
             body.querySelectorAll('[data-del-ss]').forEach((btn) => {
                 btn.onclick = async () => {
                     await deleteItem('study_sessions', btn.dataset.delSs);
-                    toast('Đã xóa phiên tự học', 'success');
+                    toast('Đã xóa phiên tự học', 'success', 2500, { force: true });
                     paint();
                 };
             });

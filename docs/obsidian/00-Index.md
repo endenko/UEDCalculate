@@ -25,6 +25,7 @@ aliases:
 4. [[04-Test-Report-and-Deployment|04. Test Report & Deployment]] — Automated pytest, OCR QA suite, JS-Python parity, Playwright E2E, GitHub push, and Vercel live deployment URL.
 5. [[05-Capacitor-Mobile-Guide|05. Capacitor Mobile Packaging Guide]] — Android & iOS native wrapper setup (`capacitor.config.json`, `package.json`).
 6. [[06-OCR-Benchmark-and-Student-Features|06. OCR Benchmark & Student Features]] — Real-image OCR benchmark, `/api/ocr/auto`, Batch OCR Queue, IndexedDB v2 (`study_sessions`, `attendance_logs`), Study Hub, and offline QR share cards.
+7. [[07-Focus-Lock-and-UED-Campus-Map|07. Deep Focus 40-20, Focus Lock & UED Campus Map]] — Focus Lock DND, 40-20 timer, fullscreen overlay, offline ambient sound, UED 459 Tôn Đức Thắng campus map & room decoder (`room_notes` v3), and pre-class room notifications.
 
 ## Core Design Principles
 

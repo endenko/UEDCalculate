@@ -4,6 +4,7 @@
  * overlap warnings against timetable, 4 views (list, countdown, week, month), and reminders.
  */
 import { deleteItem, getAll, getCurrentSemester, putItem, uid } from '../db.js';
+import { decodeUedRoom } from '../ued-campus.js';
 import { detectExamConflictsWithTimetable, weekdayLabel } from '../calc-engine.js';
 import { exportIcsCalendar, googleCalendarLink } from '../backup.js';
 import {
@@ -65,7 +66,7 @@ export async function renderExams(container, navigate, params = {}) {
                         </div>
                         <div class="field"><label>Ngày thi *</label><input class="input tabular" type="date" id="exDate" required value="${esc(item.examDate || '')}" /></div>
                         <div class="field"><label>Giờ bắt đầu *</label><input class="input tabular" type="time" id="exTime" required value="${esc(item.startTime || '07:30')}" /></div>
-                        <div class="field"><label>Phòng thi</label><input class="input" id="exRoom" value="${esc(item.classroom || '')}" placeholder="D5-104" /></div>
+                        <div class="field"><label>Phòng thi ${item.classroom ? (() => { const d = decodeUedRoom(item.classroom); return d.matched ? `<span style="color:var(--blue);font-weight:600;">(${esc(d.buildingCode)}${d.floor ? ` · Tầng ${d.floor}` : ''})</span>` : ''; })() : ''}</label><div class="row" style="gap:6px;flex-wrap:nowrap;"><input class="input" id="exRoom" value="${esc(item.classroom || '')}" placeholder="D5-104" style="flex:1;" />${existing && item.classroom ? `<button type="button" class="btn btn-soft btn-sm" id="btnExMap" title="Xem trên bản đồ UED">${icon('map-pin')}</button>` : ''}</div></div>
                         <div class="field"><label>Số báo danh (SBD)</label><input class="input tabular" id="exSbd" value="${esc(item.sbd || '')}" /></div>
                         <div class="field"><label>Hình thức thi</label><input class="input" id="exMethod" value="${esc(item.examMethod || '')}" placeholder="Trắc nghiệm / Tự luận / Thực hành" /></div>
                         <div class="field"><label>Trạng thái</label>
@@ -111,6 +112,14 @@ export async function renderExams(container, navigate, params = {}) {
                 root.querySelectorAll('.leadChk').forEach((chk) => {
                     chk.addEventListener('change', () => chk.parentElement.classList.toggle('active', chk.checked));
                 });
+                const mapExBtn = root.querySelector('#btnExMap');
+                if (mapExBtn) {
+                    mapExBtn.onclick = () => {
+                        const roomVal = root.querySelector('#exRoom').value.trim() || item.classroom;
+                        closeModal();
+                        navigate('campus', { room: roomVal });
+                    };
+                }
                 const del = root.querySelector('#btnDelEx');
                 if (del) {
                     del.onclick = async () => {

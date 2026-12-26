@@ -2,7 +2,7 @@
  * UED Calculate Application Entry & Router
  * Initializes IndexedDB, Service Worker v3, PWA install prompt, offline indicator, and theme.
  */
-import { ensureBootstrap, getAll, getSettings, putItem } from './db.js';
+import { ensureBootstrap, getAll, getCurrentSemester, getSettings, putItem } from './db.js';
 import { renderIcons, syncServiceWorkerReminders, toast } from './ui.js';
 import { renderDashboard } from './views/dashboard.js';
 import { renderOcrCenter } from './views/ocr-center.js';
@@ -16,6 +16,7 @@ import { renderCatalog } from './views/catalog.js';
 import { renderReminders } from './views/reminders.js';
 import { renderSettings } from './views/settings.js';
 import { renderStudyHub } from './views/study-hub.js';
+import { renderCampusMap } from './views/campus-map.js';
 
 const ROUTES = {
     dashboard: { title: 'Tổng quan học tập', render: renderDashboard },
@@ -29,6 +30,7 @@ const ROUTES = {
     catalog: { title: 'Danh mục học phần', render: renderCatalog },
     reminders: { title: 'Nhắc nhở học tập', render: renderReminders },
     study: { title: 'Tự học & Tiện ích SV', render: renderStudyHub },
+    campus: { title: 'Bản đồ & Phòng học UED', render: renderCampusMap },
     settings: { title: 'Cá nhân & Cài đặt', render: renderSettings },
 };
 
@@ -76,12 +78,14 @@ function updateNetworkStatus() {
 
 async function syncRemindersToSW() {
     try {
-        const [exams, reminders, settings] = await Promise.all([
+        const [exams, reminders, settings, classes, currentSem] = await Promise.all([
             getAll('examinations'),
             getAll('reminders'),
             getSettings(),
+            getAll('timetables'),
+            getCurrentSemester(),
         ]);
-        syncServiceWorkerReminders(exams, reminders, settings);
+        syncServiceWorkerReminders(exams, reminders, settings, classes, currentSem);
     } catch (_e) { /* ignore */ }
 }
 
@@ -139,7 +143,7 @@ async function boot() {
     // 7. Sync reminders whenever data changes
     window.addEventListener('uedcalc:data-changed', (ev) => {
         const s = ev.detail?.store;
-        if (s === 'examinations' || s === 'reminders' || s === 'app_settings' || s === '*') {
+        if (s === 'examinations' || s === 'reminders' || s === 'timetables' || s === 'semesters' || s === 'app_settings' || s === '*') {
             syncRemindersToSW();
         }
     });

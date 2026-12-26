@@ -1,6 +1,25 @@
 /**
- * UED Calculate Shared UI Helpers: escaping, icons, toast, modal/bottom-sheet, autocomplete, notifications.
+ * UED Calculate Shared UI Helpers: escaping, icons, toast, focus-lock, modal/bottom-sheet, autocomplete, notifications.
  */
+import { decodeUedRoom } from './ued-campus.js';
+import { currentWeekNumber, vnDayFromDate } from './calc-engine.js';
+
+export function setFocusLock(active, untilMs = 0, allowUrgent = true) {
+    window.__uedFocusLock = {
+        active: Boolean(active),
+        until: active ? (Number(untilMs) || Date.now() + 3600000) : 0,
+        allowUrgent: allowUrgent !== false,
+    };
+    if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+        navigator.serviceWorker.controller.postMessage({
+            type: 'focus_lock',
+            active: Boolean(active),
+            until: window.__uedFocusLock.until,
+            allowUrgent: window.__uedFocusLock.allowUrgent,
+        });
+    }
+    window.dispatchEvent(new CustomEvent('uedcalc:focus-lock', { detail: window.__uedFocusLock }));
+}
 export function esc(val) {
     return String(val ?? '').replace(/[&<>"']/g, (c) => ({
         '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
@@ -17,7 +36,12 @@ export function renderIcons(root = document) {
     }
 }
 
-export function toast(message, type = 'info', duration = 3200) {
+export function toast(message, type = 'info', duration = 3200, opts = {}) {
+    const fl = window.__uedFocusLock;
+    if (fl && fl.active && Date.now() < fl.until && !opts.force && type !== 'error' && !opts.urgent) {
+        // Mute non-urgent popups while Focus Lock (DND) is active
+        return;
+    }
     let stack = document.getElementById('toastStack');
     if (!stack) {
         stack = document.createElement('div');
@@ -167,7 +191,7 @@ export function semesterFullLabel(sem) {
     return `${typeLabel} · ${sem.academicYear || ''}`;
 }
 
-export function syncServiceWorkerReminders(exams = [], reminders = [], settings = null) {
+export function syncServiceWorkerReminders(exams = [], reminders = [], settings = null, classes = [], currentSem = null) {
     if (!navigator.serviceWorker || !navigator.serviceWorker.controller) return;
     if (settings && settings.notificationPreferences && !settings.notificationPreferences.enabled) return;
     const leadMsMap = {
@@ -177,25 +201,65 @@ export function syncServiceWorkerReminders(exams = [], reminders = [], settings 
         '3h': 3 * 3600000,
         '1h': 3600000,
         '30m': 30 * 60000,
+        '15m': 15 * 60000,
     };
     const items = [];
     for (const ex of exams) {
         if (ex.status === 'completed' || !ex.examDate) continue;
         const at = new Date(`${ex.examDate}T${ex.startTime || '07:30'}:00`).getTime();
         if (Number.isNaN(at) || at < Date.now()) continue;
+        const roomDec = decodeUedRoom(ex.classroom);
+        const roomText = ex.classroom ? `Phòng ${ex.classroom}${roomDec.matched && !roomDec.isOnline ? ` (${roomDec.summary})` : ''}` : 'Chưa rõ phòng';
         const leads = Array.isArray(ex.reminderLeads) ? ex.reminderLeads : ['1d', '3h'];
         leads.forEach((l) => {
             if (leadMsMap[l]) {
                 items.push({
                     id: ex.examId,
                     title: `Sắp thi: ${ex.courseName}`,
-                    body: `${ex.examDate} ${ex.startTime || ''} · Phòng ${ex.classroom || '—'}`,
+                    body: `${ex.examDate} ${ex.startTime || ''} · ${roomText}`,
                     at,
                     lead: leadMsMap[l],
-                    url: '/#exams',
+                    url: '/#campus',
+                    urgent: true,
                 });
             }
         });
+    }
+    // Pre-class room reminders for today and tomorrow (strictly honoring active studyWeeks)
+    if (Array.isArray(classes) && classes.length) {
+        const classLeads = (settings?.notificationPreferences?.classLeads) || ['15m'];
+        const semClasses = currentSem ? classes.filter((c) => c.semesterId === currentSem.semesterId) : classes;
+        for (let dayOffset = 0; dayOffset <= 1; dayOffset++) {
+            const targetDate = new Date();
+            targetDate.setDate(targetDate.getDate() + dayOffset);
+            const vnDay = vnDayFromDate(targetDate);
+            const wk = currentWeekNumber(currentSem?.weekStartDate, targetDate);
+            const dateStr = `${targetDate.getFullYear()}-${String(targetDate.getMonth() + 1).padStart(2, '0')}-${String(targetDate.getDate()).padStart(2, '0')}`;
+            for (const cl of semClasses) {
+                if (Number(cl.weekday) !== vnDay) continue;
+                if (Array.isArray(cl.studyWeeks) && cl.studyWeeks.length && !cl.studyWeeks.includes(wk)) continue;
+                if (!cl.startTime) continue;
+                const [hh, mm] = String(cl.startTime).split(':').map(Number);
+                const at = new Date(`${dateStr}T${String(hh || 7).padStart(2, '0')}:${String(mm || 0).padStart(2, '0')}:00`).getTime();
+                if (Number.isNaN(at) || at < Date.now()) continue;
+                const dec = decodeUedRoom(cl.classroom);
+                const loc = cl.classroom ? `Phòng ${cl.classroom}${dec.matched ? ` · ${dec.summary}` : ''}` : 'Xem TKB';
+                classLeads.forEach((l) => {
+                    if (leadMsMap[l]) {
+                        const lbl = l === '15m' ? '15p' : (l === '30m' ? '30p' : l);
+                        items.push({
+                            id: `cl_${cl.timetableId}_${dateStr}`,
+                            title: `Sắp vào lớp (${lbl}): ${cl.courseName}`,
+                            body: `${loc} · ${cl.startTime}–${cl.endTime || ''}`,
+                            at,
+                            lead: leadMsMap[l],
+                            url: '/#campus',
+                            urgent: true,
+                        });
+                    }
+                });
+            }
+        }
     }
     for (const rm of reminders) {
         if (rm.isCompleted || !rm.dueDate) continue;
@@ -211,6 +275,7 @@ export function syncServiceWorkerReminders(exams = [], reminders = [], settings 
                     at,
                     lead: leadMsMap[l],
                     url: '/#reminders',
+                    urgent: rm.priority === 'high',
                 });
             }
         });

@@ -4,6 +4,7 @@
  * strict individual studyWeeks filtering, conflict detection, and ICS export.
  */
 import { deleteItem, getAll, getCurrentSemester, putItem, uid } from '../db.js';
+import { decodeUedRoom } from '../ued-campus.js';
 import {
     PERIODS, currentWeekNumber, detectConflicts, shortDayLabel,
     toMinutes, vnDayFromDate, weekdayLabel,
@@ -327,7 +328,7 @@ export async function renderTimetable(container, navigate, params = {}) {
                     ${hasConflict ? `<div class="error-strip">${icon('alert-triangle')} Buổi học này bị trùng giờ với học phần khác trong cùng tuần!</div>` : ''}
                     <div class="grid grid-2" style="gap:10px;">
                         <div><div class="xs muted">Mã học phần</div><div class="fw-700 tabular">${esc(cl.courseCode || '—')}</div></div>
-                        <div><div class="xs muted">Phòng học</div><div class="fw-700">${esc(cl.classroom || '—')}</div></div>
+                        <div><div class="xs muted">Phòng học</div><div class="fw-700">${esc(cl.classroom || '—')}${cl.classroom ? (() => { const d = decodeUedRoom(cl.classroom); return d.matched ? `<div class="xs" style="color:var(--blue);font-weight:600;">${esc(d.summary)}</div>` : ''; })() : ''}</div></div>
                         <div><div class="xs muted">Thứ / Giờ học</div><div class="fw-700 tabular">${weekdayLabel(cl.weekday)} · ${esc(cl.startTime)}–${esc(cl.endTime)}</div></div>
                         <div><div class="xs muted">Tiết học</div><div class="fw-700 tabular">${cl.periods?.length ? cl.periods.join(', ') : '—'}</div></div>
                         <div style="grid-column:1/-1;"><div class="xs muted">Tuần học thực tế</div><div class="row" style="gap:4px;margin-top:4px;">${(cl.studyWeeks || []).map((w) => `<span class="badge badge-blue tabular">T${w}</span>`).join('') || '<span class="muted small">Chưa giới hạn tuần</span>'}</div></div>
@@ -338,6 +339,7 @@ export async function renderTimetable(container, navigate, params = {}) {
                     <div class="row-between" style="border-top:1px solid var(--border);padding-top:12px;flex-wrap:wrap;gap:8px;">
                         <button class="btn btn-danger btn-sm" id="btnQuickDel">${icon('trash-2')} Xóa</button>
                         <div class="row" style="gap:6px;">
+                            ${cl.classroom ? `<button class="btn btn-soft btn-sm" id="btnQuickMap">${icon('map-pin')} Bản đồ UED</button>` : ''}
                             <button class="btn btn-soft btn-sm" id="btnQuickAtt">${icon('user-check')} Chuyên cần 20%</button>
                             <button class="btn btn-primary btn-sm" id="btnQuickEdit">${icon('pencil')} Chỉnh sửa</button>
                         </div>
@@ -345,6 +347,8 @@ export async function renderTimetable(container, navigate, params = {}) {
                 </div>
             `,
             onMount: (root) => {
+                const mapBtn = root.querySelector('#btnQuickMap');
+                if (mapBtn) mapBtn.onclick = () => { closeModal(); navigate('campus', { room: cl.classroom }); };
                 root.querySelector('#btnQuickAtt').onclick = () => {
                     closeModal();
                     navigate('study', { tab: 'attendance', courseCode: cl.courseCode || (cl.courseName || '').toLowerCase() });
