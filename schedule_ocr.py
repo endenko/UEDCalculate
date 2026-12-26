@@ -11,20 +11,20 @@ import re
 
 from utils import normalize
 
-# Giờ tiết mặc định (khung 50 phút phổ biến tại UED / Đại học Đà Nẵng, sửa được trước khi lưu).
+# UED 1243/TB-ĐHSP (04/08/2025), periods 1–12. Evening times are legacy estimates.
 PERIODS = {
     1: ("07:00", "07:50"),
-    2: ("07:55", "08:45"),
-    3: ("08:50", "09:40"),
-    4: ("09:55", "10:45"),
-    5: ("10:50", "11:40"),
-    6: ("13:00", "13:50"),
-    7: ("13:55", "14:45"),
-    8: ("14:50", "15:40"),
-    9: ("15:55", "16:45"),
-    10: ("16:50", "17:40"),
-    11: ("18:00", "18:50"),
-    12: ("18:55", "19:45"),
+    2: ("07:50", "08:40"),
+    3: ("08:45", "09:35"),
+    4: ("09:40", "10:30"),
+    5: ("10:35", "11:25"),
+    6: ("11:25", "12:15"),
+    7: ("13:00", "13:50"),
+    8: ("13:50", "14:40"),
+    9: ("14:45", "15:35"),
+    10: ("15:40", "16:30"),
+    11: ("16:35", "17:25"),
+    12: ("17:25", "18:15"),
     13: ("19:50", "20:40"),
     14: ("20:45", "21:35"),
     15: ("21:40", "22:30"),
@@ -498,6 +498,21 @@ def parse_timetable(words) -> dict:
     if periods and max(n for n, _x, _y in periods) > 16 and not weeks:
         # A single 1..19 run is the week grid; tiết headers were missed.
         weeks, periods = periods, []
+    # Locate labelled columns independently of sequence numbers and credits.
+    cols = {}
+    for header in rows:
+        labels = {normalize(_text(w)): w["x"] for w in header}
+        if "thu" in labels and any(k in labels for k in ("phong", "ma hp", "buoi", "ten hp", "tc")):
+            cols = labels
+            break
+    def column(row, *labels):
+        points = [cols[k] for k in labels if k in cols]
+        if not points:
+            return ""
+        x = points[0]
+        width = min((abs(z-x) for z in cols.values() if z != x), default=70)
+        return " ".join(_text(w) for w in row if abs(w["x"]-x) <= max(9, width*.48))
+
     parsed = []
     warnings = []
     for row in rows:
@@ -519,8 +534,6 @@ def parse_timetable(words) -> dict:
 
         for word in row:
             text = _text(word)
-            if day is None:
-                day = _day(text)
             if not code:
                 code = _code(text)
             key = normalize(text)
@@ -530,6 +543,19 @@ def parse_timetable(words) -> dict:
                 buoi = "Chiều"
             elif "toi" == key:
                 buoi = "Tối"
+        explicit = re.search(r"\b(?:thu\s*(?:[2-7]|hai|ba|tu|nam|sau|bay)|t\s*[2-7]|chu nhat|cn)\b", folded_row)
+        if explicit:
+            day = _day(re.sub(r"^t\s+([2-7])$", r"t\1", explicit[0]))
+        if not day:
+            day = _day(column(row,"thu"))
+        if not day and not cols:
+            # A bare number immediately before the session, or first in a grid.
+            for idx, w in enumerate(row):
+                if idx and normalize(_text(w)) in ("sang","chieu","toi"):
+                    day = _day(_text(row[idx-1]))
+                    break
+            if not day and periods and row and not cols and not code:
+                day = _day(_text(row[0]))
         if day is None and not code:
             continue
 
@@ -569,6 +595,20 @@ def parse_timetable(words) -> dict:
         name = " ".join(name_parts).strip(" |-")
         # Remove trailing "Tiết ..." or "Tuần ..." noise from inline mobile parses
         name = re.sub(r"\b(ti[eêế]t|tu[aầ]n)\s*[:.]?\s*[\d,\-\s–]+", "", name, flags=re.IGNORECASE).strip(" |-")
+        a = column(row,"tiet bat dau","tiet bd")
+        n = column(row,"so tiet")
+        if not period_marks and a.isdigit() and n.isdigit() and 1 <= int(a) <= 15 and 1 <= int(n) <= 16-int(a):
+            period_marks = list(range(int(a),int(a)+int(n)))
+        teacher = column(row,"giang vien","ten cb","gv","can bo")
+        lecturer = teacher if re.fullmatch(r"[^\W\d_][^\d]{3,70}",teacher) else ""
+        credits = column(row,"tc","tin chi","so tc")
+        room = _room(column(row,"phong","phong hoc")) or room
+        if not group:
+            g = re.search(r"\b\d{2}-\d{3,4}\b", joined)
+            group = g[0] if g else ""
+        mask = re.search(r"(?<!\S)[0-9-]{10,25}(?!\S)",joined)
+        if not week_marks and mask and all(c=="-" or c==str(i%10) for i,c in enumerate(mask[0],1)):
+            week_marks = [i for i,c in enumerate(mask[0],1) if c!="-"]
         row_conf = _row_conf(row)
         missing = []
         if not day:
@@ -585,6 +625,7 @@ def parse_timetable(words) -> dict:
         for start, end, group_periods in period_span(period_marks) or [("", "", [])]:
             parsed.append({
                 "thu": day,
+                "tin_chi": int(credits) if credits.isdigit() and 1 <= int(credits) <= 15 else None,
                 "ma_hp": code,
                 "nhom": group,
                 "si_so": size,
@@ -610,7 +651,7 @@ def parse_timetable(words) -> dict:
         "week_start": _week_start(blob),
         "nam_hoc": nam,
         "hoc_ky": ky,
-        "periods": PERIODS,
+        "periods": {str(k): v for k, v in PERIODS.items()},
         "warnings": warnings,
     }
 
@@ -632,9 +673,9 @@ def attach_catalog(rows):
             item["match"] = "ma_hp"
             item["validation_status"] = "matched_code" if not item.get("missing_fields") else "needs_review"
             item["confidence"] = min(99, max(item.get("confidence", 75), 85))
-        elif name:
+        elif name and not code:
             found = db.search_subjects(name, limit=1)
-            if found:
+            if found and normalize(found[0]["ten_mon"]) == normalize(name):
                 item["ten_mon"] = found[0]["ten_mon"]
                 if found[0].get("ma_hp") and not item.get("ma_hp"):
                     item["ma_hp"] = found[0]["ma_hp"]
