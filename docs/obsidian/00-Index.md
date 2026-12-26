@@ -28,6 +28,7 @@ aliases:
 7. [[07-Focus-Lock-and-UED-Campus-Map|07. Deep Focus 40-20, Focus Lock & UED Campus Map]] — Focus Lock DND, 40-20 timer, fullscreen overlay, offline ambient sound, UED 459 Tôn Đức Thắng campus map & room decoder (`room_notes` v3), and pre-class room notifications.
 8. [[08-Flashcards-Quick-Search-and-Registration|08. Flashcards, Quick Search & Roadmap Registration]] — IndexedDB v4 `flashcards`, `Ctrl+K` global search, live topbar Focus Lock pill, pre-class alert lead selector, and 1-click CTĐT course registration.
 9. [[09-Credit-Planner-and-Theme-System|09. Smart Credit Planner & Theme System]] — `POST /api/academic/planner/recommend`, IndexedDB v5 `credit_plans`, 6 color palettes + custom hex picker, and Light/Dark/System modes.
+10. [[10-MongoDB-Atlas-Migration|10. MongoDB Atlas (PyMongo) Migration]] — Full server DB migration from SQLite to MongoDB Atlas with zero-crash fallback, `seed_db.py` CLI, and 4 indexed collections.
 
 ## Core Design Principles
 

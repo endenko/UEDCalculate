@@ -19,25 +19,8 @@ SCOPES = "https://www.googleapis.com/auth/calendar.events"
 
 
 def ensure_tables():
-    conn = db.get_db()
-    try:
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS calendar_feed (
-                token TEXT PRIMARY KEY,
-                schedule_json TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                revoked INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS google_calendar (
-                session_id TEXT PRIMARY KEY,
-                refresh_token TEXT NOT NULL,
-                calendar_id TEXT,
-                updated_at TEXT NOT NULL
-            );
-        """)
-        conn.commit()
-    finally:
-        conn.close()
+    db.get_collection("calendar_feed").create_index([("token", 1)], unique=True)
+    db.get_collection("google_calendar").create_index([("session_id", 1)], unique=True)
 
 
 def oauth_enabled() -> bool:
@@ -47,40 +30,26 @@ def oauth_enabled() -> bool:
 def save_feed(schedule: dict, previous: str = "") -> str:
     ensure_tables()
     token = secrets.token_urlsafe(24)
-    conn = db.get_db()
-    try:
-        if previous:
-            conn.execute("UPDATE calendar_feed SET revoked=1 WHERE token=?", (previous,))
-        conn.execute(
-            "INSERT INTO calendar_feed (token, schedule_json, created_at, revoked) VALUES (?,?,?,0)",
-            (token, json.dumps(schedule, ensure_ascii=False), datetime.utcnow().isoformat(timespec="seconds")),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    col = db.get_collection("calendar_feed")
+    if previous:
+        col.update_one({"token": previous}, {"$set": {"revoked": 1}})
+    col.insert_one({
+        "token": token,
+        "schedule_json": json.dumps(schedule, ensure_ascii=False),
+        "created_at": datetime.utcnow().isoformat(timespec="seconds"),
+        "revoked": 0,
+    })
     return token
 
 
 def revoke_feed(token: str) -> None:
     ensure_tables()
-    conn = db.get_db()
-    try:
-        conn.execute("UPDATE calendar_feed SET revoked=1 WHERE token=?", (token,))
-        conn.commit()
-    finally:
-        conn.close()
+    db.get_collection("calendar_feed").update_one({"token": token}, {"$set": {"revoked": 1}})
 
 
 def load_feed(token: str):
     ensure_tables()
-    conn = db.get_db()
-    try:
-        row = conn.execute(
-            "SELECT schedule_json FROM calendar_feed WHERE token=? AND revoked=0",
-            (token,),
-        ).fetchone()
-    finally:
-        conn.close()
+    row = db.get_collection("calendar_feed").find_one({"token": token, "revoked": 0}, {"_id": 0})
     if not row:
         return None
     return json.loads(row["schedule_json"])
@@ -246,29 +215,24 @@ def refresh_access(refresh_token: str) -> str:
 
 def save_google(session_id: str, refresh_token: str, calendar_id: str = ""):
     ensure_tables()
-    conn = db.get_db()
-    try:
-        conn.execute(
-            """INSERT INTO google_calendar (session_id, refresh_token, calendar_id, updated_at)
-               VALUES (?,?,?,?)
-               ON CONFLICT(session_id) DO UPDATE SET
-                 refresh_token=excluded.refresh_token,
-                 calendar_id=COALESCE(NULLIF(excluded.calendar_id, ''), google_calendar.calendar_id),
-                 updated_at=excluded.updated_at""",
-            (session_id, refresh_token, calendar_id or "", datetime.utcnow().isoformat(timespec="seconds")),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    col = db.get_collection("google_calendar")
+    existing = col.find_one({"session_id": session_id}, {"_id": 0, "calendar_id": 1})
+    keep_cal = calendar_id or (existing.get("calendar_id") if existing else "") or ""
+    col.update_one(
+        {"session_id": session_id},
+        {"$set": {
+            "session_id": session_id,
+            "refresh_token": refresh_token,
+            "calendar_id": keep_cal,
+            "updated_at": datetime.utcnow().isoformat(timespec="seconds"),
+        }},
+        upsert=True,
+    )
 
 
 def google_session(session_id: str):
     ensure_tables()
-    conn = db.get_db()
-    try:
-        return conn.execute("SELECT * FROM google_calendar WHERE session_id=?", (session_id,)).fetchone()
-    finally:
-        conn.close()
+    return db.get_collection("google_calendar").find_one({"session_id": session_id}, {"_id": 0})
 
 
 def ensure_ued_calendar(access_token: str, current: str = "") -> str:

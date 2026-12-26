@@ -30,37 +30,12 @@ def _token_subset(left: str, right: str) -> bool:
 
 def list_programs():
     import db
-    conn = db.get_db()
-    try:
-        rows = conn.execute(
-            """
-            SELECT nganh, MIN(khoa) AS khoa, COUNT(*) AS so_mon,
-                   COALESCE(SUM(tin_chi), 0) AS tin_chi
-            FROM hoc_phan
-            WHERE nganh IS NOT NULL AND nganh != '' AND nganh != 'Danh sách gốc (repo)'
-            GROUP BY nganh
-            ORDER BY khoa, nganh
-            """
-        ).fetchall()
-    finally:
-        conn.close()
-    return [
-        {"nganh": r["nganh"], "khoa": r["khoa"], "so_mon": r["so_mon"], "tin_chi": int(r["tin_chi"] or 0)}
-        for r in rows
-    ]
+    return db.list_programs()
 
 
 def _program_courses(nganh: str):
     import db
-    conn = db.get_db()
-    try:
-        rows = conn.execute(
-            "SELECT ma_hp, ten_mon, tin_chi FROM hoc_phan WHERE nganh=? ORDER BY ten_mon, ma_hp",
-            (nganh,),
-        ).fetchall()
-    finally:
-        conn.close()
-    return [dict(r) for r in rows]
+    return db.program_courses(nganh)
 
 
 def _letter(course: dict) -> str:

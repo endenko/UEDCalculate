@@ -1,77 +1,387 @@
 # -*- coding: utf-8 -*-
 """
-Database layer — SQLite (zero-config).
+Database layer — MongoDB Atlas (PyMongo) with zero-crash in-memory fallback.
 
-Tables
-  danh_muc_mon(ten_mon PK, tin_chi, ma_hp, khoa, so_nganh)   -- one row per unique subject name
-                                                              (same schema as original + extra cols)
-  hoc_phan(ma_hp, ten_mon, tin_chi, khoa, nganh, nguon)       -- every course of every UED program
+Collections
+  danh_muc_mon   { ten_mon (unique), tin_chi, ma_hp, khoa, khoa_cu, so_nganh }
+  hoc_phan       { ma_hp, ten_mon, tin_chi, khoa, khoa_cu, nganh, nguon }
+  calendar_feed  { token (unique), schedule_json, created_at, revoked }
+  google_calendar{ session_id (unique), refresh_token, calendar_id, updated_at }
 
 Seed files
   data/danh_muc_mon.csv      original IT-faculty list (ten_mon,tin_chi)
-  data/hoc_phan_ued.csv      all faculties, extracted from official UED CTĐT khóa 2025 PDFs
+  data/hoc_phan_ued.csv      all faculties, extracted from official UED CTĐT PDFs
+
+Environment variables
+  MONGODB_URI (or MONGO_URI) — MongoDB Atlas connection string
+  MONGODB_DB_NAME            — Database name (default: 'ued_calculate')
+  MONGODB_ALLOW_FALLBACK     — '1' to fall back to in-memory store if Atlas ping fails
 """
+from __future__ import annotations
+
+import copy
 import csv
 import os
 import re
-import sqlite3
+import threading
 from collections import Counter, defaultdict
+from urllib.parse import urlparse
+
+import certifi
+import pymongo
 
 from utils import no_accent_vietnamese
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.environ.get('DB_PATH', '/tmp/grade.db' if os.environ.get('VERCEL') else os.path.join(BASE, 'grade.db'))
 SEED_CSV = os.path.join(BASE, 'data', 'danh_muc_mon.csv')
 UED_CSV = os.path.join(BASE, 'data', 'hoc_phan_ued.csv')
 
+_lock = threading.Lock()
+_client = None
+_mongo_db = None
+_backend = None  # "mongodb_atlas" | "memory_mongo_fallback"
+_db_name = None
 _cache = None  # in-memory subject list for fuzzy matching
+_lookup_cache = {}
+_course_index = None
 
 
-def _ensure_db_dir():
-    d = os.path.dirname(DB_PATH)
-    if d:
-        os.makedirs(d, exist_ok=True)
+def _load_dotenv_if_present() -> None:
+    """Lightweight .env loader (only sets keys not already defined in os.environ)."""
+    for fname in ('.env.local', '.env'):
+        path = os.path.join(BASE, fname)
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, 'r', encoding='utf-8') as fh:
+                for raw in fh:
+                    line = raw.strip()
+                    if not line or line.startswith('#') or '=' not in line:
+                        continue
+                    k, v = line.split('=', 1)
+                    k = k.strip()
+                    v = v.strip().strip('"').strip("'")
+                    if k and k not in os.environ:
+                        os.environ[k] = v
+        except OSError:
+            pass
 
 
-def get_db():
-    _ensure_db_dir()
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+_load_dotenv_if_present()
 
 
-def init_db():
-    conn = get_db()
-    try:
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS danh_muc_mon (
-                ten_mon  TEXT PRIMARY KEY,
-                tin_chi  INTEGER NOT NULL DEFAULT 3
-            );
-            CREATE TABLE IF NOT EXISTS hoc_phan (
-                ma_hp   TEXT,
-                ten_mon TEXT NOT NULL,
-                tin_chi INTEGER,
-                khoa    TEXT,
-                khoa_cu TEXT,
-                nganh   TEXT,
-                nguon   TEXT,
-                PRIMARY KEY (ma_hp, nganh, ten_mon)
-            );
-            CREATE INDEX IF NOT EXISTS ix_hp_ten ON hoc_phan(ten_mon);
-        """)
-        hp_cols = {r[1] for r in conn.execute("PRAGMA table_info(hoc_phan)")}
-        if 'khoa_cu' not in hp_cols:
-            conn.execute("ALTER TABLE hoc_phan ADD COLUMN khoa_cu TEXT")
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(danh_muc_mon)")}
-        for col in ('ma_hp', 'khoa', 'so_nganh', 'khoa_cu'):
-            if col not in cols:
-                conn.execute(f"ALTER TABLE danh_muc_mon ADD COLUMN {col} TEXT")
-        conn.commit()
-    finally:
-        conn.close()
+# ========================================================
+# Pure-Python PyMongo-compatible fallback (used only when MONGODB_URI is unset)
+# ========================================================
+def _match_filter(doc: dict, flt: dict | None) -> bool:
+    if not flt:
+        return True
+    for k, cond in flt.items():
+        if k == "$or":
+            if not any(_match_filter(doc, sub) for sub in (cond or [])):
+                return False
+            continue
+        if k == "$and":
+            if not all(_match_filter(doc, sub) for sub in (cond or [])):
+                return False
+            continue
+        val = doc.get(k)
+        if isinstance(cond, dict):
+            for op, target in cond.items():
+                if op == "$ne" and val == target:
+                    return False
+                if op == "$nin" and val in (target or []):
+                    return False
+                if op == "$in" and val not in (target or []):
+                    return False
+                if op == "$exists":
+                    exists = k in doc
+                    if bool(target) != exists:
+                        return False
+        else:
+            if val != cond:
+                return False
+    return True
 
 
+def _apply_projection(doc: dict, proj: dict | None) -> dict:
+    if not proj:
+        return copy.deepcopy(doc)
+    excludes = {k for k, v in proj.items() if not v}
+    includes = {k for k, v in proj.items() if v}
+    if includes:
+        out = {k: copy.deepcopy(doc[k]) for k in includes if k in doc}
+        if "_id" not in excludes and "_id" in doc:
+            out["_id"] = copy.deepcopy(doc["_id"])
+        return out
+    return {k: copy.deepcopy(v) for k, v in doc.items() if k not in excludes}
+
+
+class _LocalCursor:
+    def __init__(self, docs: list[dict], projection: dict | None = None):
+        self._docs = docs
+        self._projection = projection
+
+    def sort(self, key_or_list, direction=1):
+        specs = key_or_list if isinstance(key_or_list, list) else [(key_or_list, direction)]
+        docs = list(self._docs)
+        for field, order in reversed(specs):
+            reverse = order == -1
+            docs.sort(key=lambda d: (d.get(field) is None, str(d.get(field) or "")), reverse=reverse)
+        self._docs = docs
+        return self
+
+    def skip(self, n: int):
+        self._docs = self._docs[max(0, int(n)):]
+        return self
+
+    def limit(self, n: int):
+        if n and int(n) > 0:
+            self._docs = self._docs[:int(n)]
+        return self
+
+    def __iter__(self):
+        for d in self._docs:
+            yield _apply_projection(d, self._projection)
+
+
+class _LocalMongoCollection:
+    def __init__(self, name: str):
+        self.name = name
+        self._docs: list[dict] = []
+        self._lock = threading.Lock()
+        self._unique_keys: list[tuple[str, ...]] = []
+
+    def create_index(self, keys, unique: bool = False, **_kwargs):
+        if unique:
+            fields = tuple(k for k, _d in (keys if isinstance(keys, list) else [(keys, 1)]))
+            if fields and fields not in self._unique_keys:
+                self._unique_keys.append(fields)
+        return "local_index"
+
+    def _matches_unique(self, existing: dict, candidate: dict) -> bool:
+        for fields in self._unique_keys:
+            if all(existing.get(f) == candidate.get(f) for f in fields):
+                return True
+        return False
+
+    def delete_many(self, flt: dict | None = None):
+        with self._lock:
+            before = len(self._docs)
+            if not flt:
+                self._docs.clear()
+            else:
+                self._docs = [d for d in self._docs if not _match_filter(d, flt)]
+            return type("DeleteResult", (), {"deleted_count": before - len(self._docs)})()
+
+    def insert_one(self, doc: dict):
+        with self._lock:
+            item = copy.deepcopy(doc)
+            if any(self._matches_unique(e, item) for e in self._docs):
+                raise pymongo.errors.DuplicateKeyError(f"Duplicate key in local collection '{self.name}'")
+            self._docs.append(item)
+            return type("InsertOneResult", (), {"inserted_id": item.get("_id")})()
+
+    def insert_many(self, docs: list[dict], ordered: bool = True):
+        with self._lock:
+            count = 0
+            for doc in docs:
+                item = copy.deepcopy(doc)
+                if any(self._matches_unique(e, item) for e in self._docs):
+                    if ordered:
+                        raise pymongo.errors.DuplicateKeyError(f"Duplicate key in local collection '{self.name}'")
+                    continue
+                self._docs.append(item)
+                count += 1
+            return type("InsertManyResult", (), {"inserted_count": count})()
+
+    def update_one(self, flt: dict, update: dict, upsert: bool = False):
+        with self._lock:
+            for d in self._docs:
+                if _match_filter(d, flt):
+                    if "$set" in update:
+                        d.update(copy.deepcopy(update["$set"]))
+                    return type("UpdateResult", (), {"matched_count": 1, "modified_count": 1})()
+            if upsert:
+                new_doc = {k: v for k, v in (flt or {}).items() if not isinstance(v, dict)}
+                if "$setOnInsert" in update:
+                    new_doc.update(copy.deepcopy(update["$setOnInsert"]))
+                if "$set" in update:
+                    new_doc.update(copy.deepcopy(update["$set"]))
+                self._docs.append(new_doc)
+                return type("UpdateResult", (), {"matched_count": 0, "modified_count": 1})()
+            return type("UpdateResult", (), {"matched_count": 0, "modified_count": 0})()
+
+    def find(self, flt: dict | None = None, projection: dict | None = None):
+        with self._lock:
+            matched = [copy.deepcopy(d) for d in self._docs if _match_filter(d, flt)]
+        return _LocalCursor(matched, projection)
+
+    def find_one(self, flt: dict | None = None, projection: dict | None = None):
+        with self._lock:
+            for d in self._docs:
+                if _match_filter(d, flt):
+                    return _apply_projection(d, projection)
+        return None
+
+    def count_documents(self, flt: dict | None = None) -> int:
+        with self._lock:
+            if not flt:
+                return len(self._docs)
+            return sum(1 for d in self._docs if _match_filter(d, flt))
+
+    def distinct(self, key: str, flt: dict | None = None) -> list:
+        with self._lock:
+            seen = []
+            seen_set = set()
+            for d in self._docs:
+                if not _match_filter(d, flt):
+                    continue
+                v = d.get(key)
+                if v not in seen_set:
+                    seen_set.add(v)
+                    seen.append(v)
+            return seen
+
+
+class _LocalMongoDatabase:
+    def __init__(self, name: str):
+        self.name = name
+        self._collections: dict[str, _LocalMongoCollection] = {}
+        self._lock = threading.Lock()
+
+    def __getitem__(self, name: str) -> _LocalMongoCollection:
+        with self._lock:
+            col = self._collections.get(name)
+            if col is None:
+                col = _LocalMongoCollection(name)
+                self._collections[name] = col
+            return col
+
+    def get_collection(self, name: str) -> _LocalMongoCollection:
+        return self[name]
+
+
+# ========================================================
+# Connection Management
+# ========================================================
+def get_mongo_uri() -> str:
+    return (os.environ.get("MONGODB_URI") or os.environ.get("MONGO_URI") or "").strip()
+
+
+def get_db_name(uri: str = "") -> str:
+    env_name = (os.environ.get("MONGODB_DB_NAME") or "").strip()
+    if env_name:
+        return env_name
+    if uri:
+        parsed = urlparse(uri)
+        path_db = (parsed.path or "").lstrip("/").strip()
+        if path_db:
+            return path_db
+    return "ued_calculate"
+
+
+def reset_connection() -> None:
+    global _client, _mongo_db, _backend, _db_name, _cache
+    with _lock:
+        if _client is not None:
+            try:
+                _client.close()
+            except Exception:
+                pass
+        _client = None
+        _mongo_db = None
+        _backend = None
+        _db_name = None
+        _cache = None
+    clear_lookup_cache()
+
+
+def connect_mongo(uri: str | None = None, db_name: str | None = None, force_reconnect: bool = False):
+    global _client, _mongo_db, _backend, _db_name
+    with _lock:
+        if _mongo_db is not None and not force_reconnect and uri is None and db_name is None:
+            return _mongo_db
+        if _client is not None:
+            try:
+                _client.close()
+            except Exception:
+                pass
+            _client = None
+
+        resolved_uri = (uri if uri is not None else get_mongo_uri()).strip()
+        resolved_db = (db_name if db_name is not None else get_db_name(resolved_uri)).strip() or "ued_calculate"
+        _db_name = resolved_db
+
+        if resolved_uri:
+            allow_fallback = os.environ.get("MONGODB_ALLOW_FALLBACK", "0") == "1"
+            try:
+                client = pymongo.MongoClient(
+                    resolved_uri,
+                    tlsCAFile=certifi.where(),
+                    serverSelectionTimeoutMS=5000,
+                    connectTimeoutMS=5000,
+                )
+                client.admin.command("ping")
+                _client = client
+                _mongo_db = client[resolved_db]
+                _backend = "mongodb_atlas"
+                return _mongo_db
+            except Exception:
+                if not allow_fallback:
+                    raise
+
+        _client = None
+        _mongo_db = _LocalMongoDatabase(resolved_db)
+        _backend = "memory_mongo_fallback"
+        return _mongo_db
+
+
+def get_mongo_db():
+    if _mongo_db is None:
+        return connect_mongo()
+    return _mongo_db
+
+
+def get_collection(name: str):
+    return get_mongo_db()[name]
+
+
+def db_status() -> dict:
+    if _mongo_db is None:
+        connect_mongo()
+    return {
+        "backend": _backend or "memory_mongo_fallback",
+        "atlas_configured": bool(get_mongo_uri()),
+        "db_name": _db_name or get_db_name(),
+        "pymongo_version": pymongo.__version__,
+    }
+
+
+def init_db() -> None:
+    mdb = get_mongo_db()
+    hp = mdb["hoc_phan"]
+    hp.create_index([("ma_hp", 1), ("nganh", 1), ("ten_mon", 1)], unique=True)
+    hp.create_index([("ten_mon", 1)])
+    hp.create_index([("nganh", 1)])
+    hp.create_index([("ma_hp", 1)])
+    hp.create_index([("khoa", 1)])
+
+    dm = mdb["danh_muc_mon"]
+    dm.create_index([("ten_mon", 1)], unique=True)
+    dm.create_index([("ma_hp", 1)])
+    dm.create_index([("khoa", 1)])
+
+    cf = mdb["calendar_feed"]
+    cf.create_index([("token", 1)], unique=True)
+
+    gc = mdb["google_calendar"]
+    gc.create_index([("session_id", 1)], unique=True)
+
+
+# ========================================================
+# Course Name Normalization & CSV Seeding
+# ========================================================
 # Headings glued on by the CTĐT scan ("Kiến thức Nghiệp vụ sư phạm ...").
 _NAME_HEADINGS = (
     "kiến thức thực tập và khóa luận tốt nghiệp",
@@ -107,151 +417,279 @@ def clean_course_name(name: str) -> str:
     return text or " ".join((name or "").split())
 
 
-def _read_csv(path):
+def _read_csv(path: str) -> list[dict]:
     if not os.path.exists(path):
         return []
     with open(path, 'r', encoding='utf-8-sig') as f:
         return list(csv.DictReader(f))
 
 
-def seed_from_csv(csv_path=SEED_CSV, ued_csv=UED_CSV):
+def seed_from_csv(csv_path: str = SEED_CSV, ued_csv: str = UED_CSV) -> int:
     global _cache
     init_db()
-    conn = get_db()
-    try:
-        conn.execute("DELETE FROM hoc_phan")
-        conn.execute("DELETE FROM danh_muc_mon")
-        n_hp = 0
-        for r in _read_csv(ued_csv):
-            conn.execute("INSERT OR IGNORE INTO hoc_phan (ma_hp,ten_mon,tin_chi,khoa,khoa_cu,nganh,nguon) VALUES (?,?,?,?,?,?,?)",
-                         (r['ma_hp'] or None, clean_course_name(r['ten_mon']),
-                          int(r['tin_chi']) if r['tin_chi'] else None,
-                          r['khoa'], r.get('khoa_cu', ''), r['nganh'], r['nguon']))
-            n_hp += 1
-        # original list (khoa Tin) kept as-is
-        for r in _read_csv(csv_path):
-            try:
-                tc = int(float(r.get('tin_chi') or 3))
-            except ValueError:
-                tc = 3
-            conn.execute("INSERT OR IGNORE INTO hoc_phan (ma_hp,ten_mon,tin_chi,khoa,khoa_cu,nganh,nguon) VALUES (?,?,?,?,?,?,?)",
-                         (None, clean_course_name(r['ten_mon']), tc, 'Toán – Tin', 'Tin học', 'Danh sách gốc (repo)', 'repo gốc'))
-        # unique-name view used by fuzzy matching
-        groups = defaultdict(list)
-        for row in conn.execute("SELECT * FROM hoc_phan"):
-            groups[row['ten_mon']].append(row)
-        for name, rows in groups.items():
-            credits = Counter(r['tin_chi'] for r in rows if r['tin_chi'] is not None)
-            tc = credits.most_common(1)[0][0] if credits else 3
-            codes = Counter(r['ma_hp'] for r in rows if r['ma_hp'])
-            khoa = Counter(r['khoa'] for r in rows if r['khoa'])
-            kcu = Counter(r['khoa_cu'] for r in rows if r['khoa_cu'])
-            conn.execute("INSERT OR REPLACE INTO danh_muc_mon (ten_mon,tin_chi,ma_hp,khoa,so_nganh,khoa_cu) VALUES (?,?,?,?,?,?)",
-                         (name, tc, codes.most_common(1)[0][0] if codes else None,
-                          khoa.most_common(1)[0][0] if khoa else None,
-                          str(len({r['nganh'] for r in rows})),
-                          kcu.most_common(1)[0][0] if kcu else None))
-        conn.commit()
-        total = conn.execute("SELECT COUNT(*) FROM danh_muc_mon").fetchone()[0]
-    finally:
-        conn.close()
+    mdb = get_mongo_db()
+
+    hp_seen = set()
+    hp_docs = []
+    n_hp = 0
+
+    for r in _read_csv(ued_csv):
+        ma_hp = (r.get('ma_hp') or '').strip() or None
+        ten_mon = clean_course_name(r.get('ten_mon') or '')
+        nganh = (r.get('nganh') or '').strip()
+        n_hp += 1
+        key = (ma_hp, nganh, ten_mon)
+        if key in hp_seen:
+            continue
+        hp_seen.add(key)
+        hp_docs.append({
+            "ma_hp": ma_hp,
+            "ten_mon": ten_mon,
+            "tin_chi": int(r['tin_chi']) if r.get('tin_chi') else None,
+            "khoa": r.get('khoa') or "",
+            "khoa_cu": r.get('khoa_cu') or "",
+            "nganh": nganh,
+            "nguon": r.get('nguon') or "",
+        })
+
+    # original list (khoa Tin) kept as-is
+    for r in _read_csv(csv_path):
+        try:
+            tc = int(float(r.get('tin_chi') or 3))
+        except ValueError:
+            tc = 3
+        ten_mon = clean_course_name(r.get('ten_mon') or '')
+        nganh = 'Danh sách gốc (repo)'
+        key = (None, nganh, ten_mon)
+        if key in hp_seen:
+            continue
+        hp_seen.add(key)
+        hp_docs.append({
+            "ma_hp": None,
+            "ten_mon": ten_mon,
+            "tin_chi": tc,
+            "khoa": 'Toán – Tin',
+            "khoa_cu": 'Tin học',
+            "nganh": nganh,
+            "nguon": 'repo gốc',
+        })
+
+    # unique-name view used by fuzzy matching
+    groups = defaultdict(list)
+    for row in hp_docs:
+        groups[row['ten_mon']].append(row)
+
+    dm_docs = []
+    for name, rows in groups.items():
+        credits = Counter(r['tin_chi'] for r in rows if r['tin_chi'] is not None)
+        tc = credits.most_common(1)[0][0] if credits else 3
+        codes = Counter(r['ma_hp'] for r in rows if r['ma_hp'])
+        khoa = Counter(r['khoa'] for r in rows if r['khoa'])
+        kcu = Counter(r['khoa_cu'] for r in rows if r['khoa_cu'])
+        dm_docs.append({
+            "ten_mon": name,
+            "tin_chi": tc,
+            "ma_hp": codes.most_common(1)[0][0] if codes else None,
+            "khoa": khoa.most_common(1)[0][0] if khoa else None,
+            "so_nganh": str(len({r['nganh'] for r in rows})),
+            "khoa_cu": kcu.most_common(1)[0][0] if kcu else None,
+        })
+
+    hp_col = mdb["hoc_phan"]
+    dm_col = mdb["danh_muc_mon"]
+    hp_col.delete_many({})
+    dm_col.delete_many({})
+    if hp_docs:
+        hp_col.insert_many(hp_docs, ordered=False)
+    if dm_docs:
+        dm_col.insert_many(dm_docs, ordered=False)
+
     _cache = None
     clear_lookup_cache()
-    print(f"[db] Seed: {n_hp} dòng học phần UED, {total} môn (tên duy nhất) vào {DB_PATH}")
+    total = len(dm_docs)
+    print(f"[db] Seed ({_backend}): {n_hp} dòng học phần UED ({len(hp_docs)} unique), {total} môn vào MongoDB db='{_db_name}'")
     return total
 
 
-def all_subjects():
+# ========================================================
+# Query Helpers
+# ========================================================
+def all_subjects() -> list[dict]:
     """Cached list of dicts with precomputed normalized names for fuzzy matching."""
     global _cache
     if _cache is None:
         from utils import normalize
-        conn = get_db()
-        try:
-            rows = conn.execute("SELECT ten_mon, tin_chi, ma_hp, khoa, khoa_cu FROM danh_muc_mon").fetchall()
-        finally:
-            conn.close()
+        rows = list(get_collection("danh_muc_mon").find(
+            {},
+            {"_id": 0, "ten_mon": 1, "tin_chi": 1, "ma_hp": 1, "khoa": 1, "khoa_cu": 1},
+        ))
         cleaned = []
         seen = set()
         for r in rows:
-            name = clean_course_name(r['ten_mon'])
+            name = clean_course_name(r.get('ten_mon') or '')
             if name in seen:
                 continue
             seen.add(name)
-            cleaned.append(dict(ten_mon=name, tin_chi=r['tin_chi'], ma_hp=r['ma_hp'], khoa=r['khoa'], khoa_cu=r['khoa_cu'],
-                                norm=normalize(name)))
+            cleaned.append({
+                "ten_mon": name,
+                "tin_chi": r.get('tin_chi'),
+                "ma_hp": r.get('ma_hp'),
+                "khoa": r.get('khoa'),
+                "khoa_cu": r.get('khoa_cu'),
+                "norm": normalize(name),
+            })
         _cache = cleaned
     return _cache
 
 
-def by_code(code):
-    conn = get_db()
-    try:
-        r = conn.execute("SELECT ten_mon, tin_chi FROM hoc_phan WHERE ma_hp=? LIMIT 1", (code,)).fetchone()
-        if not r:
-            return None
-        hit = dict(r)
-        hit['ten_mon'] = clean_course_name(hit['ten_mon'])
-        return hit
-    finally:
-        conn.close()
+def by_code(code: str) -> dict | None:
+    r = get_collection("hoc_phan").find_one({"ma_hp": code}, {"_id": 0, "ten_mon": 1, "tin_chi": 1})
+    if not r:
+        return None
+    return {"ten_mon": clean_course_name(r.get("ten_mon") or ""), "tin_chi": r.get("tin_chi")}
 
 
-def stats():
-    conn = get_db()
-    try:
-        return {
-            'subjects': conn.execute("SELECT COUNT(*) FROM danh_muc_mon").fetchone()[0],
-            'rows': conn.execute("SELECT COUNT(*) FROM hoc_phan").fetchone()[0],
-            'codes': conn.execute("SELECT COUNT(DISTINCT ma_hp) FROM hoc_phan WHERE ma_hp IS NOT NULL").fetchone()[0],
-            'faculties': [dict(khoa=r[0], nganh=r[1], so_mon=r[2]) for r in conn.execute(
-                "SELECT khoa, COUNT(DISTINCT nganh), COUNT(DISTINCT ten_mon) FROM hoc_phan GROUP BY khoa ORDER BY khoa")],
-            'faculties_old': [dict(khoa=r[0], nganh=r[1], so_mon=r[2]) for r in conn.execute(
-                "SELECT khoa_cu, COUNT(DISTINCT nganh), COUNT(DISTINCT ten_mon) FROM hoc_phan WHERE khoa_cu<>'' GROUP BY khoa_cu ORDER BY khoa_cu")],
-        }
-    finally:
-        conn.close()
+def list_programs() -> list[dict]:
+    rows = list(get_collection("hoc_phan").find(
+        {"nganh": {"$nin": [None, "", "Danh sách gốc (repo)"]}},
+        {"_id": 0, "nganh": 1, "khoa": 1, "tin_chi": 1},
+    ))
+    grouped = defaultdict(lambda: {"khoas": [], "count": 0, "credits": 0})
+    for r in rows:
+        nganh = r.get("nganh")
+        if not nganh:
+            continue
+        g = grouped[nganh]
+        if r.get("khoa"):
+            g["khoas"].append(r["khoa"])
+        g["count"] += 1
+        g["credits"] += int(r.get("tin_chi") or 0)
+    out = [{
+        "nganh": nganh,
+        "khoa": min(g["khoas"]) if g["khoas"] else "",
+        "so_mon": g["count"],
+        "tin_chi": g["credits"],
+    } for nganh, g in grouped.items()]
+    out.sort(key=lambda x: (x["khoa"] or "", x["nganh"] or ""))
+    return out
 
 
-_lookup_cache = {}
-_course_index = None
+def program_courses(nganh: str) -> list[dict]:
+    rows = list(get_collection("hoc_phan").find(
+        {"nganh": nganh},
+        {"_id": 0, "ma_hp": 1, "ten_mon": 1, "tin_chi": 1},
+    ).sort([("ten_mon", 1), ("ma_hp", 1)]))
+    return rows
 
 
-def _build_course_index():
+def query_courses(q: str = "", khoa: str = "", nganh: str = "", limit: int = 30, offset: int = 0) -> tuple[int, list[dict]]:
+    hp_col = get_collection("hoc_phan")
+    if q:
+        hits = search_subjects(q, limit=min(100, offset + limit), khoa=khoa or None)
+        if nganh:
+            allowed = set(hp_col.distinct("ten_mon", {"nganh": nganh}))
+            hits = [h for h in hits if h["ten_mon"] in allowed]
+        return len(hits), hits[offset: offset + limit]
+
+    flt: dict = {"nganh": {"$ne": "Danh sách gốc (repo)"}}
+    if khoa:
+        flt["$or"] = [{"khoa": khoa}, {"khoa_cu": khoa}]
+    if nganh:
+        flt["nganh"] = nganh
+    rows = list(hp_col.find(flt, {"_id": 0, "ma_hp": 1, "ten_mon": 1, "tin_chi": 1, "khoa": 1, "nganh": 1}))
+    grouped = {}
+    for r in rows:
+        ma = r.get("ma_hp") or ""
+        ten = r.get("ten_mon") or ""
+        key = (ma, ten)
+        g = grouped.get(key)
+        if g is None:
+            g = {
+                "ma_hp": ma,
+                "ten_mon": clean_course_name(ten),
+                "tin_chi": int(r.get("tin_chi") or 0),
+                "khoa": r.get("khoa") or "",
+                "programs": [],
+            }
+            grouped[key] = g
+        else:
+            tc = int(r.get("tin_chi") or 0)
+            if tc > g["tin_chi"]:
+                g["tin_chi"] = tc
+            if r.get("khoa") and (not g["khoa"] or r["khoa"] < g["khoa"]):
+                g["khoa"] = r["khoa"]
+        ng = r.get("nganh")
+        if ng and ng not in g["programs"]:
+            g["programs"].append(ng)
+    ordered = sorted(grouped.values(), key=lambda x: x["ten_mon"])
+    for item in ordered:
+        item["programs"] = item["programs"][:6]
+    return len(ordered), ordered[offset: offset + limit]
+
+
+def stats() -> dict:
+    hp_col = get_collection("hoc_phan")
+    dm_col = get_collection("danh_muc_mon")
+    rows = list(hp_col.find({}, {"_id": 0, "khoa": 1, "khoa_cu": 1, "nganh": 1, "ten_mon": 1, "ma_hp": 1}))
+    by_khoa = defaultdict(lambda: {"nganhs": set(), "mons": set()})
+    by_old = defaultdict(lambda: {"nganhs": set(), "mons": set()})
+    codes = set()
+    for r in rows:
+        if r.get("ma_hp"):
+            codes.add(r["ma_hp"])
+        k = r.get("khoa") or ""
+        by_khoa[k]["nganhs"].add(r.get("nganh") or "")
+        by_khoa[k]["mons"].add(r.get("ten_mon") or "")
+        kcu = r.get("khoa_cu") or ""
+        if kcu:
+            by_old[kcu]["nganhs"].add(r.get("nganh") or "")
+            by_old[kcu]["mons"].add(r.get("ten_mon") or "")
+    return {
+        'subjects': dm_col.count_documents({}),
+        'rows': len(rows),
+        'codes': len(codes),
+        'faculties': [
+            {"khoa": k, "nganh": len(v["nganhs"]), "so_mon": len(v["mons"])}
+            for k, v in sorted(by_khoa.items(), key=lambda item: item[0])
+        ],
+        'faculties_old': [
+            {"khoa": k, "nganh": len(v["nganhs"]), "so_mon": len(v["mons"])}
+            for k, v in sorted(by_old.items(), key=lambda item: item[0])
+        ],
+    }
+
+
+def _build_course_index() -> list[dict]:
     from utils import normalize
-    conn = get_db()
-    try:
-        rows = conn.execute(
-            """SELECT ma_hp, ten_mon, tin_chi, khoa, nganh FROM hoc_phan
-               WHERE nganh IS NOT NULL AND nganh != '' AND nganh != 'Danh sách gốc (repo)'"""
-        ).fetchall()
-    finally:
-        conn.close()
+    rows = list(get_collection("hoc_phan").find(
+        {"nganh": {"$nin": [None, "", "Danh sách gốc (repo)"]}},
+        {"_id": 0, "ma_hp": 1, "ten_mon": 1, "tin_chi": 1, "khoa": 1, "nganh": 1},
+    ))
     grouped = {}
     for row in rows:
-        name = clean_course_name(row["ten_mon"])
+        name = clean_course_name(row.get("ten_mon") or "")
         item = grouped.get(name)
         if item is None:
             item = {
                 "ten_mon": name,
-                "ma_hp": row["ma_hp"] or "",
-                "tin_chi": row["tin_chi"],
-                "khoa": row["khoa"] or "",
+                "ma_hp": row.get("ma_hp") or "",
+                "tin_chi": row.get("tin_chi"),
+                "khoa": row.get("khoa") or "",
                 "programs": [],
                 "norm": normalize(name),
-                "code": str(row["ma_hp"] or "").lower(),
+                "code": str(row.get("ma_hp") or "").lower(),
             }
             grouped[name] = item
-        if row["ma_hp"] and not item["ma_hp"]:
+        if row.get("ma_hp") and not item["ma_hp"]:
             item["ma_hp"] = row["ma_hp"]
             item["code"] = str(row["ma_hp"]).lower()
-        program = row["nganh"]
+        program = row.get("nganh")
         if program and program not in item["programs"]:
             item["programs"].append(program)
     return list(grouped.values())
 
 
-def course_index():
+def course_index() -> list[dict]:
     global _course_index
     if _course_index is None:
         _course_index = _build_course_index()
@@ -320,9 +758,13 @@ def search_subjects(query, limit=20, khoa=None):
             seen = {s['ten_mon'] for s in out}
             for _, score, idx in process.extract(q, [s['norm'] for s in subs], scorer=fuzz.WRatio, limit=limit * 2):
                 if score >= 86 and subs[idx]['ten_mon'] not in seen:
-                    out.append(subs[idx]); seen.add(subs[idx]['ten_mon'])
+                    out.append(subs[idx])
+                    seen.add(subs[idx]['ten_mon'])
         except ImportError:
             pass
-    return [{'ten_mon': s['ten_mon'], 'tin_chi': s['tin_chi'], 'ma_hp': s['ma_hp'],
-             'khoa': s['khoa'] + (f" (cũ: {s['khoa_cu']})" if s['khoa_cu'] else '') if s['khoa'] else s['khoa']}
-            for s in out[:limit]]
+    return [{
+        'ten_mon': s['ten_mon'],
+        'tin_chi': s['tin_chi'],
+        'ma_hp': s['ma_hp'],
+        'khoa': s['khoa'] + (f" (cũ: {s['khoa_cu']})" if s['khoa_cu'] else '') if s['khoa'] else s['khoa'],
+    } for s in out[:limit]]

@@ -164,51 +164,7 @@ def academic_courses():
     except ValueError:
         limit, offset = 30, 0
 
-    conn = db.get_db()
-    try:
-        if q:
-            hits = db.search_subjects(q, limit=min(100, offset + limit), khoa=khoa or None)
-            if nganh:
-                allowed = {
-                    r["ten_mon"]
-                    for r in conn.execute("SELECT DISTINCT ten_mon FROM hoc_phan WHERE nganh=?", (nganh,)).fetchall()
-                }
-                hits = [h for h in hits if h["ten_mon"] in allowed]
-            total = len(hits)
-            items = hits[offset: offset + limit]
-        else:
-            where = ["nganh != 'Danh sách gốc (repo)'"]
-            params = []
-            if khoa:
-                where.append("(khoa = ? OR khoa_cu = ?)")
-                params.extend([khoa, khoa])
-            if nganh:
-                where.append("nganh = ?")
-                params.append(nganh)
-            sql_where = " AND ".join(where)
-            total = conn.execute(
-                f"SELECT COUNT(DISTINCT COALESCE(ma_hp, '') || '|' || ten_mon) FROM hoc_phan WHERE {sql_where}",
-                params,
-            ).fetchone()[0]
-            rows = conn.execute(
-                f"""SELECT ma_hp, ten_mon, MAX(tin_chi) AS tin_chi, MIN(khoa) AS khoa,
-                           GROUP_CONCAT(DISTINCT nganh) AS nganhs
-                    FROM hoc_phan
-                    WHERE {sql_where}
-                    GROUP BY COALESCE(ma_hp, ''), ten_mon
-                    ORDER BY ten_mon
-                    LIMIT ? OFFSET ?""",
-                params + [limit, offset],
-            ).fetchall()
-            items = [{
-                "ma_hp": r["ma_hp"] or "",
-                "ten_mon": db.clean_course_name(r["ten_mon"]),
-                "tin_chi": int(r["tin_chi"] or 0),
-                "khoa": r["khoa"] or "",
-                "programs": (r["nganhs"] or "").split(",")[:6] if r["nganhs"] else [],
-            } for r in rows]
-    finally:
-        conn.close()
+    total, items = db.query_courses(q=q, khoa=khoa, nganh=nganh, limit=limit, offset=offset)
 
     return jsonify({
         "success": True,

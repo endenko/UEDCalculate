@@ -4,7 +4,7 @@
 ====================================================
 Ported from LocalOCR.py (original repo) with these changes:
   * No hardcoded Windows paths (tesseract path, Google key.json) — all env-driven
-  * Database: SQL Server/pyodbc -> SQLite (db.py), same danh_muc_mon schema
+  * Database: MongoDB Atlas via PyMongo (db.py), same danh_muc_mon/hoc_phan collections (local fallback when MONGODB_URI unset)
   * Handwriting OCR: Google Cloud Vision -> Vietnamese OCR (PaddleOCR lang='vi'),
     with Tesseract (vie+eng) kept for computer-screenshot mode
   * Google Vision remains available as an OPTIONAL engine (OCR_HANDWRITING_ENGINE=google
@@ -593,6 +593,7 @@ def health():
         "success": True,
         "status": "ok",
         "ocr": engines.engine_status(),
+        "database": db.db_status(),
         "queue_worker": worker_alive,
         "queue_pid": os.getpid(),
     })
@@ -1157,6 +1158,7 @@ def api_news():
     })
 
 
+db.connect_mongo()
 db.init_db()
 if not db.all_subjects():
     db.seed_from_csv()

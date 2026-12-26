@@ -13,9 +13,9 @@ tags:
 ## Automated Backend & OCR Suite (`pytest`)
 
 - **Command**: `OCR_LIGHT=1 .venv/Scripts/python.exe -m pytest -q --ignore=tests/test_queue_gunicorn.py -k "not test_consumer_survives_fork"`
-- **Scope**: 67 upstream tests + 10 API v2/summary tests (`test_api_v2_and_ocr_summary.py`) + 10 OCR QA conditions (`test_ocr_qa_suite.py`) + 2 JS↔Python exact calculation parity tests (`test_calc_parity.py`) + 8 real-image OCR regression tests (`test_real_ocr_samples.py`) + 2 Campus Map & Focus Lock tests (`test_campus_and_focus.py`) + 3 Credit Planner & Theme Engine tests (`test_planner_and_themes.py`).
+- **Scope**: 67 upstream tests + 10 API v2/summary tests (`test_api_v2_and_ocr_summary.py`) + 10 OCR QA conditions (`test_ocr_qa_suite.py`) + 2 JS↔Python exact calculation parity tests (`test_calc_parity.py`) + 8 real-image OCR regression tests (`test_real_ocr_samples.py`) + 2 Campus Map & Focus Lock tests (`test_campus_and_focus.py`) + 3 Credit Planner & Theme Engine tests (`test_planner_and_themes.py`) + 5 MongoDB Atlas migration tests (`test_mongodb_migration.py`).
 - **Note**: `test_queue_gunicorn.py` and `test_consumer_survives_fork` are POSIX-only (`os.fork()` / `os.killpg()`) and skipped on Windows hosts.
-- **Result**: **102/102 PASSED** (`60.92s`).
+- **Result**: **107/107 PASSED** (`83.66s`).
 
 ## Browser E2E Verification (Playwright Headless Edge)
 
@@ -52,7 +52,7 @@ tags:
 
 ## Knowledge Graph
 
-- Re-indexed with **Graphify AST**: `93` code files, `2,002` nodes, `5,340` edges, `84` communities (`graphify-out/graph.json`).
+- Re-indexed with **Graphify AST**: `94` code files, `2,051` nodes, `5,440` edges, `78` communities (`graphify-out/graph.json`).
 
 ## Deployment
 
@@ -66,4 +66,4 @@ tags:
   - `POST /api/academic/grades/calculate` → `200 OK` (`scoped.cpa: 3.25`, `rule: "qd1586"`)
   - `POST /api/ocr/timetable` (`thoi-khoa-bieu.png`) → `200 OK` (`ma_hp: "31241014"`, `tiet: [1, 2]`, `tuan: [1, 5]`, `week_start: "2026-08-17"`, `confidence: 85`)
 
-Linked notes: [[00-Index]] · [[01-Repository-Audit-and-Feature-Mapping]] · [[02-System-and-Data-Architecture]] · [[03-API-Contracts-and-Risks]] · [[06-OCR-Benchmark-and-Student-Features]] · [[07-Focus-Lock-and-UED-Campus-Map]] · [[08-Flashcards-Quick-Search-and-Registration]] · [[09-Credit-Planner-and-Theme-System]]
+Linked notes: [[00-Index]] · [[01-Repository-Audit-and-Feature-Mapping]] · [[02-System-and-Data-Architecture]] · [[03-API-Contracts-and-Risks]] · [[06-OCR-Benchmark-and-Student-Features]] · [[07-Focus-Lock-and-UED-Campus-Map]] · [[08-Flashcards-Quick-Search-and-Registration]] · [[09-Credit-Planner-and-Theme-System]] · [[10-MongoDB-Atlas-Migration]]
