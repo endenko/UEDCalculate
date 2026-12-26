@@ -20,7 +20,7 @@ def health():
 
 
 @app.post('/api/ocr/uploads')
-@ocr_limit
+@limiter.limit(os.environ.get("OCR_RATE_LIMIT", "5 per minute; 30 per hour"))
 def prepare_ocr():
     return cloud_jobs.prepare(request.get_json(silent=True))
 
