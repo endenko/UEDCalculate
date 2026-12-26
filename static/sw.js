@@ -1,5 +1,5 @@
 /* UED Calculate Service Worker v3 — offline-first app shell + deduplicated local reminders */
-const CACHE = 'ued-calculate-static-v10';
+const CACHE = 'ued-calculate-static-v11-ued-tkb';
 const PRECACHE = [
     '/',
     '/offline.html',
