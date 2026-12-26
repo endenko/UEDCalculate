@@ -83,6 +83,12 @@ export async function renderCampusMap(container, navigate, params = {}) {
                     ${state.query ? `<button class="btn btn-yellow btn-sm" id="btnClearCampus">Xóa</button>` : ''}
                 </div>
             </section>
+            <details class="card" style="margin:12px 0 16px">
+                <summary style="cursor:pointer;font-weight:700">Sơ đồ phòng và lối vào · C3 và Nhà Khuê Văn (A5)</summary>
+                <p class="small muted">Trung tâm Tin học UED · Sơ đồ ngày 23/02/2025. Dùng để tìm vị trí phòng. Số phòng thi và lối đi có thể thay đổi theo đợt.</p>
+                <a target="_blank" rel="noopener" href="/static/ued-rooms.png"><img loading="lazy" src="/static/ued-rooms.png" alt="Sơ đồ nhà C3, tầng 1 nhà A5 và lối vào khu vực thi" style="width:100%;max-width:880px;display:block;margin:auto"></a>
+                <a href="https://ttth.ued.udn.vn/vi/news/tin-hoat-dong/thong-bao-danh-sach-thi-va-lich-thi-chinh-thuc-ky-thi-cap-chung-chi-udcnttcb-khoa-thi-ngay-23-02-2025-153.html?download=1&amp;id=3" rel="noopener" target="_blank">Xem bản gốc của trường</a>
+            </details>
 
             ${decodedQuery ? `
                 <section class="card" style="margin-bottom:16px;border:2px solid ${decodedQuery.matched ? 'var(--blue)' : 'var(--orange)'};">
