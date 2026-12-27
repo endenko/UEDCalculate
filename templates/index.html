@@ -47,6 +47,14 @@
       } catch (e) {}
     })();
   </script>
+  <style>
+    @media (max-width: 480px) {
+      #netStatusText, .mobile-brand img { display: none; }
+      .topbar-actions { gap: 5px; }
+      .topbar-actions .btn-icon { width: 38px; height: 38px; }
+      #topbarFocusPill span { display: none; }
+    }
+  </style>
 </head>
 <body>
   <div class="app-shell">
@@ -97,7 +105,7 @@
         <div class="row">
           <div class="mobile-brand">
             <img src="/static/ued-logo.png" alt="UED Calculate" />
-            <span class="fw-800" style="color:var(--blue-deep);font-size:16px;">UED Calculate</span>
+            <button type="button" id="mobileMenu" class="btn btn-soft btn-sm" aria-haspopup="dialog"><i data-lucide="menu"></i> Menu</button>
           </div>
           <div class="topbar-title desktop-only" id="topbarTitle">Tổng quan học tập</div>
         </div>
@@ -133,6 +141,6 @@
   <script src="/static/vendor/lucide.min.js"></script>
   <script src="/static/vendor/chart.umd.min.js"></script>
   <script src="/static/vendor/qrcode.js"></script>
-  <script type="module" src="/static/app/main.js?v=nav13"></script>
+  <script type="module" src="/static/app/main.js?v=nav14"></script>
 </body>
 </html>

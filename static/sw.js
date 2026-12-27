@@ -1,5 +1,5 @@
 /* UED Calculate Service Worker v3 — offline-first app shell + deduplicated local reminders */
-const CACHE = 'ued-calculate-static-v13-nav';
+const CACHE = 'ued-calculate-static-v14-nav';
 const PRECACHE = [
     '/',
     '/offline.html',
@@ -16,7 +16,7 @@ const PRECACHE = [
     '/static/app/views/ocr-center.js',
     '/static/app/views/timetable.js',
     '/static/app/views/exams.js',
-    '/static/app/views/semesters.js',
+    '/static/app/views/semesters.js?v=nav14',
     '/static/app/views/grades.js',
     '/static/app/views/simulator.js',
     '/static/app/views/roadmap.js',
@@ -24,11 +24,11 @@ const PRECACHE = [
     '/static/app/views/reminders.js',
     '/static/app/views/study-hub.js',
     '/static/app/views/campus-map.js',
-    '/static/app/views/credit-planner.js',
+    '/static/app/views/credit-planner.js?v=nav14',
     '/static/app/views/settings.js',
     '/static/campus.webp',
-    '/static/app/views/student.js?v=nav13',
-    '/static/app/main.js?v=nav13',
+    '/static/app/views/student.js?v=nav14',
+    '/static/app/main.js?v=nav14',
     '/static/vendor/chart.umd.min.js',
     '/static/vendor/lucide.min.js',
     '/static/vendor/qrcode.js',

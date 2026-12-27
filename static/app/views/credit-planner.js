@@ -94,11 +94,14 @@ export async function renderCreditPlanner(container, navigate) {
     }
 
     async function fetchPlan(overwriteSchedule = true) {
+        if (state.loading) return false;
         state.loading = true;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 25000);
         paint();
         try {
             const res = await fetch('/api/academic/planner/recommend', {
-                method: 'POST',
+                method: 'POST', signal: controller.signal,
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     nganh: state.nganh,
@@ -134,8 +137,10 @@ export async function renderCreditPlanner(container, navigate) {
             offlineMode = true;
             buildOfflineFallback();
         }
+        clearTimeout(timeout);
         state.loading = false;
         paint();
+        return !offlineMode;
     }
 
     async function persistPlan() {
@@ -344,6 +349,9 @@ export async function renderCreditPlanner(container, navigate) {
                 </div>
             ` : ''}
         `;
+        if (state.loading) {
+            container.querySelectorAll('input, select, button').forEach(el => { el.disabled = true; });
+        }
         renderIcons(container);
 
         container.querySelector('#plProgramSel').onchange = async (e) => {
@@ -370,7 +378,10 @@ export async function renderCreditPlanner(container, navigate) {
             state.includeSummer = e.target.checked;
             fetchPlan(true);
         };
-        container.querySelector('#btnAutoArrange').onclick = () => fetchPlan(true).then(() => toast('Đã tự động sắp xếp tín chỉ cân bằng!', 'success'));
+        container.querySelector('#btnAutoArrange').onclick = async () => {
+            if (await fetchPlan(true)) toast('Đã tự động sắp xếp tín chỉ cân bằng!', 'success');
+            else toast('Không xếp được tín chỉ. Kế hoạch hiện tại được giữ nguyên.', 'warning');
+        };
         container.querySelector('#btnSavePlan').onclick = () => persistPlan();
         container.querySelector('#btnApplyNextSem').onclick = async () => {
             const first = state.semesters[0];
