@@ -1,5 +1,5 @@
 /* UED Calculate Service Worker v3 — offline-first app shell + deduplicated local reminders */
-const CACHE = 'ued-calculate-static-v12-student';
+const CACHE = 'ued-calculate-static-v13-nav';
 const PRECACHE = [
     '/',
     '/offline.html',
@@ -27,8 +27,8 @@ const PRECACHE = [
     '/static/app/views/credit-planner.js',
     '/static/app/views/settings.js',
     '/static/campus.webp',
-    '/static/app/views/student.js',
-    '/static/app/main.js',
+    '/static/app/views/student.js?v=nav13',
+    '/static/app/main.js?v=nav13',
     '/static/vendor/chart.umd.min.js',
     '/static/vendor/lucide.min.js',
     '/static/vendor/qrcode.js',
@@ -41,7 +41,7 @@ const PRECACHE = [
 self.addEventListener('install', (event) => {
     event.waitUntil(
         caches.open(CACHE).then(async (cache) => {
-            await Promise.allSettled(PRECACHE.map((url) => cache.add(url)));
+            await Promise.allSettled(PRECACHE.map((url) => cache.add(new Request(url, { cache: 'reload' }))));
         }).then(() => self.skipWaiting())
     );
 });
@@ -49,7 +49,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
     event.waitUntil(
         caches.keys()
-            .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+            .then((keys) => Promise.all(keys.filter((k) => k.startsWith('ued-calculate-static-') && k !== CACHE).map((k) => caches.delete(k))))
             .then(() => self.clients.claim())
     );
 });
@@ -137,7 +137,7 @@ self.addEventListener('fetch', (event) => {
 
     if (request.mode === 'navigate') {
         event.respondWith(
-            fetch(request)
+            fetch(request, { cache: 'no-cache' })
                 .then((response) => {
                     if (response && response.ok) {
                         const copy = response.clone();
@@ -147,6 +147,22 @@ self.addEventListener('fetch', (event) => {
                 })
                 .catch(async () => (await caches.match('/')) || (await caches.match('/offline.html')))
         );
+        return;
+    }
+
+    // Keep the router in sync with the HTML even after an offline session.
+    if (url.pathname.startsWith('/static/') && /\.(js|css)$/.test(url.pathname)) {
+        event.respondWith((async () => {
+            const cache = await caches.open(CACHE);
+            try {
+                const fresh = await fetch(request, { cache: 'no-cache' });
+                if (!fresh.ok) return (await cache.match(request)) || fresh;
+                await cache.put(request, fresh.clone()).catch(() => {});
+                return fresh;
+            } catch {
+                return (await cache.match(request)) || Response.error();
+            }
+        })());
         return;
     }
 

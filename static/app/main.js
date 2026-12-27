@@ -21,7 +21,7 @@ import { renderStudyHub } from './views/study-hub.js';
 import { renderCampusMap } from './views/campus-map.js';
 import { renderCreditPlanner } from './views/credit-planner.js';
 
-import { renderNews, renderConduct } from './views/student.js';
+import { renderNews, renderConduct } from './views/student.js?v=nav13';
 
 const ROUTES = {
     conduct: { title: 'Điểm rèn luyện', render: renderConduct },
