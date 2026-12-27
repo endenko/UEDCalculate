@@ -28,7 +28,8 @@ def _fold_keep_punct(text: str) -> str:
     )
     nfd = unicodedata.normalize("NFD", raw)
     stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
-    return stripped.lower()
+    # Common OCR confusions restricted to Vietnamese semester labels.
+    return re.sub(r"\bh[aoρ]c\s+k[ygji]\b", "hoc ky", stripped.lower())
 
 
 def _num_from(text: str) -> float | None:
@@ -45,7 +46,7 @@ def _num_from(text: str) -> float | None:
 
 def _term_from_text(text: str) -> dict | None:
     raw = _fold_keep_punct(text)
-    hk = re.search(r"h\w{0,3}c\s*k[yi]\w*\s*[:\-]?\s*(he|\d)", raw)
+    hk = re.search(r"h\w{0,3}c\s*k[yi]\w*\s*[:\-]?\s*(he(?!\s*(?:4|10)\b)|\d)", raw)
     nam = re.search(r"n\w{0,3}m\s*[hb]\w{0,3}c\s*[:\-]?\s*(20\d{2})\s*[-–]?\s*(20\d{2})", raw)
     if hk and not nam:
         # Strict same-line/header fallback when year label was garbled by OCR (e.g. "Nm boc:")
@@ -103,7 +104,7 @@ _TL = r"(?:tich|tlic|tlch)\s*(?:luy|liy|ly|ilty|lu)"
 _TB = r"(?:tb|trung\s*[bh]inh)"
 _HE4 = r"(?:he\s*4|h[4e]\s*4|h\s*4|\(4\))"
 _HE10 = r"(?:he\s*10|h[4e]\s*10|h\s*10|\(10\))"
-_DRL = r"(?:diem|prem|ciem|p[rl]em|d[rl]em)?\s*r[e3]n\s*luy[e3]n"
+_DRL = r"(?:diem|prem|ciem|p[rl]em|d[rl]em)?\s*r[e3]n\s*luy[e3]?n"
 
 
 def parse_cpa_summary(words, lines=None) -> dict:
@@ -327,6 +328,12 @@ def detect_screenshot_type(words, lines=None) -> dict:
         "cpa": 0,
         "grade_summary": 0,
     }
+
+    raw = " ".join(str(w.get("text") or "") for w in (words or []))
+    if len(codes) >= 2 and len(re.findall(r"\d{1,2}:\d{2}", raw)) >= 2 and re.search(r"\d{2}[-/]\d{2}[-/]\d{4}", raw):
+        scores["exam"] += 100
+    if len(codes) >= 2 and len(re.findall(r"(?<!\S)[xX×](?!\S)", raw)) >= 6:
+        scores["timetable"] += 100
 
     # Exam signals
     if re.search(r"lich\s*thi", blob):

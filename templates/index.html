@@ -47,6 +47,14 @@
       } catch (e) {}
     })();
   </script>
+  <style>
+    @media (max-width: 480px) {
+      #netStatusText, .mobile-brand img { display: none; }
+      .topbar-actions { gap: 5px; }
+      .topbar-actions .btn-icon { width: 38px; height: 38px; }
+      #topbarFocusPill span { display: none; }
+    }
+  </style>
 </head>
 <body>
   <div class="app-shell">
@@ -77,6 +85,8 @@
       <button class="nav-item" data-route="study"><i data-lucide="timer"></i> Tự học &amp; Tiện ích</button>
       <button class="nav-item" data-route="campus"><i data-lucide="map-pin"></i> Bản đồ &amp; Phòng học</button>
 
+      <button class="nav-item" data-route="conduct"><i data-lucide="clipboard-check"></i> Điểm rèn luyện</button>
+      <button class="nav-item" data-route="news"><i data-lucide="newspaper"></i> Tin tức UED</button>
       <div class="nav-group-label">Hệ thống</div>
       <button class="nav-item" data-route="settings"><i data-lucide="settings"></i> Cá nhân &amp; Cài đặt</button>
 
@@ -95,7 +105,7 @@
         <div class="row">
           <div class="mobile-brand">
             <img src="/static/ued-logo.png" alt="UED Calculate" />
-            <span class="fw-800" style="color:var(--blue-deep);font-size:16px;">UED Calculate</span>
+            <button type="button" id="mobileMenu" class="btn btn-soft btn-sm" aria-haspopup="dialog"><i data-lucide="menu"></i> Menu</button>
           </div>
           <div class="topbar-title desktop-only" id="topbarTitle">Tổng quan học tập</div>
         </div>
@@ -131,6 +141,6 @@
   <script src="/static/vendor/lucide.min.js"></script>
   <script src="/static/vendor/chart.umd.min.js"></script>
   <script src="/static/vendor/qrcode.js"></script>
-  <script type="module" src="/static/app/main.js"></script>
+  <script type="module" src="/static/app/main.js?v=nav14"></script>
 </body>
 </html>

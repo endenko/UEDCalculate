@@ -183,9 +183,9 @@ export async function renderTimetable(container, navigate, params = {}) {
     const semesters = await getAll('semesters');
     const curSem = await getCurrentSemester();
     const state = {
-        semesterId: curSem?.semesterId || semesters[0]?.semesterId || '',
+        semesterId: params.semesterId || curSem?.semesterId || semesters[0]?.semesterId || '',
         view: 'week', // day | week | semester
-        week: currentWeekNumber(curSem?.weekStartDate),
+        week: currentWeekNumber((semesters.find(s=>s.semesterId===params.semesterId)||curSem)?.weekStartDate),
         selectedDay: vnDayFromDate(new Date()),
     };
 
@@ -225,7 +225,7 @@ export async function renderTimetable(container, navigate, params = {}) {
             weekday: state.selectedDay || 2,
             periods: [1, 2, 3],
             startTime: '07:00',
-            endTime: '09:40',
+            endTime: PERIODS[3][1],
             studyWeeks: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
             lecturer: '',
             classType: 'Lý thuyết',
@@ -254,6 +254,9 @@ export async function renderTimetable(container, navigate, params = {}) {
                         <div class="field"><label>Tuần học (vd: 2,3,4,6,8)</label><input class="input tabular" id="fWeeks" value="${esc((item.studyWeeks || []).join(','))}" /></div>
                         <div class="field"><label>Giờ bắt đầu</label><input class="input tabular" type="time" id="fStart" value="${esc(item.startTime || '07:00')}" /></div>
                         <div class="field"><label>Giờ kết thúc</label><input class="input tabular" type="time" id="fEnd" value="${esc(item.endTime || '08:45')}" /></div>
+                        <div class="field"><label>Nhóm HP</label><input class="input" id="courseGroup" value="${esc(item.courseGroup || item.group || '')}" /></div>
+                        <div class="field"><label>Sĩ số</label><input class="input" id="classSize" value="${esc(item.classSize || '')}" /></div>
+                        <div class="field"><label>Buổi</label><input class="input" id="sessionLabel" value="${esc(item.sessionLabel || '')}" /></div>
                         <div class="field" style="grid-column:1/-1;"><label>Giảng viên</label><input class="input" id="fLect" value="${esc(item.lecturer || '')}" /></div>
                         <div class="field" style="grid-column:1/-1;"><label>Ghi chú</label><input class="input" id="fNotes" value="${esc(item.notes || '')}" /></div>
                     </div>
@@ -308,6 +311,9 @@ export async function renderTimetable(container, navigate, params = {}) {
                         startTime: root.querySelector('#fStart').value,
                         endTime: root.querySelector('#fEnd').value,
                         studyWeeks: weeks,
+                        courseGroup: root.querySelector('#courseGroup').value.trim(),
+                        classSize: root.querySelector('#classSize').value.trim(),
+                        sessionLabel: root.querySelector('#sessionLabel').value.trim(),
                         lecturer: root.querySelector('#fLect').value.trim(),
                         notes: root.querySelector('#fNotes').value.trim(),
                         color: item.color || BLOCK_COLORS[Math.floor(Math.random() * BLOCK_COLORS.length)],
@@ -332,6 +338,7 @@ export async function renderTimetable(container, navigate, params = {}) {
                         <div><div class="xs muted">Thứ / Giờ học</div><div class="fw-700 tabular">${weekdayLabel(cl.weekday)} · ${esc(cl.startTime)}–${esc(cl.endTime)}</div></div>
                         <div><div class="xs muted">Tiết học</div><div class="fw-700 tabular">${cl.periods?.length ? cl.periods.join(', ') : '—'}</div></div>
                         <div style="grid-column:1/-1;"><div class="xs muted">Tuần học thực tế</div><div class="row" style="gap:4px;margin-top:4px;">${(cl.studyWeeks || []).map((w) => `<span class="badge badge-blue tabular">T${w}</span>`).join('') || '<span class="muted small">Chưa giới hạn tuần</span>'}</div></div>
+                        <div><div class="xs muted">Nhóm · Sĩ số · Buổi</div>${esc(cl.courseGroup||cl.group||'—')} · ${esc(cl.classSize||'—')} · ${esc(cl.sessionLabel||'—')}</div>
                         <div><div class="xs muted">Giảng viên</div><div class="fw-700">${esc(cl.lecturer || '—')}</div></div>
                         <div><div class="xs muted">Loại hình</div><div class="fw-700">${esc(cl.classType || 'Lý thuyết')}</div></div>
                         ${cl.notes ? `<div style="grid-column:1/-1;"><div class="xs muted">Ghi chú</div><div>${esc(cl.notes)}</div></div>` : ''}
@@ -559,7 +566,7 @@ export async function renderTimetable(container, navigate, params = {}) {
                                 <div class="tabular" style="min-width:60px;"><div class="fw-800">${esc(cl.startTime)}</div><div class="xs muted">${esc(cl.endTime)}</div></div>
                                 <div style="flex:1;">
                                     <div class="fw-800">${esc(cl.courseName)}</div>
-                                    <div class="small muted">${esc(cl.classroom || '—')} · ${esc(cl.classType || 'Lý thuyết')} · Tiết ${(cl.periods || []).join('–') || '—'}</div>
+                                    <div class="small muted">${esc(cl.classroom || '—')} · ${esc(cl.lecturer || cl.classType || '')} · ${esc(cl.courseGroup||cl.group||'')} · Tiết ${(cl.periods || []).join('–') || '—'}</div>
                                 </div>
                                 ${conflictIds.has(cl.timetableId) ? `<span class="badge badge-red">Trùng giờ</span>` : ''}
                             </div>

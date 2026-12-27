@@ -155,6 +155,21 @@ def reconstruct_lines_phone(word_list):
 
 
 def reconstruct_lines(word_list, mode):
+    # Dense portal rows are closer together than the generic merge threshold.
+    # Measure their spacing from the course code column before joining words.
+    if mode in ('phone', 'computer') and word_list:
+        import statistics
+        ys = sorted(w['y'] for w in word_list if re.fullmatch(r'\d{8}', w['text']))
+        groups = sum(bool(re.fullmatch(r'\d{2}-\d{4}', w['text'])) for w in word_list)
+        if len(ys) >= 3 and groups >= 2:
+            pitch = statistics.median(b-a for a,b in zip(ys,ys[1:]))
+            if pitch > 6:
+                rows = []
+                for word in sorted(word_list, key=lambda w: w['y']):
+                    if not rows or word['y'] - rows[-1][0]['y'] > pitch * .55:
+                        rows.append([])
+                    rows[-1].append(word)
+                return [' '.join(w['text'] for w in sorted(row, key=lambda w: w['x'])) for row in rows]
     if mode == 'phone':
         return reconstruct_lines_phone(word_list)
     if mode == 'handwriting':
@@ -292,9 +307,9 @@ def extract_term(lines):
     # Normalize Latin Extended characters (e.g. Näm -> nam, boc -> hoc) while keeping hyphens
     raw_lines = [ocr_summary._fold_keep_punct(ln) for ln in (lines or [])]
     raw_joined = "\n".join(raw_lines)
-    hk = re.search(r"h\w{0,3}c\s*k[yi]\w*\s*[:\-]?\s*(he|\d)", folded)
+    hk = re.search(r"h\w{0,3}c\s*k[yi]\w*\s*[:\-]?\s*(he(?!\s*(?:4|10)\b)|\d)", folded)
     if not hk:
-        hk = re.search(r"h\w{0,3}c\s*k[yi]\w*\s*[:\-]?\s*(he|\d)", raw_joined)
+        hk = re.search(r"h\w{0,3}c\s*k[yi]\w*\s*[:\-]?\s*(he(?!\s*(?:4|10)\b)|\d)", raw_joined)
     nam = re.search(r"n\w{0,3}m\s*[hb]\w{0,3}c\s*[:\-]?\s*(20\d{2})\s*[-–]\s*(20\d{2})", raw_joined)
     if not nam:
         nam = re.search(r"n\w{0,3}m\s*h\w{0,3}c\s*[:\-]?\s*(20\d{2})\s*-\s*(20\d{2})", folded)
@@ -604,6 +619,49 @@ def api_stats():
     return jsonify(db.stats())
 
 
+@app.post('/api/personal/backup')
+@limiter.limit("12 per minute")
+def personal_backup():
+    """Single-owner snapshots. No public enrolment or student-ID authentication."""
+    import hmac
+    import json
+    from datetime import datetime, timezone
+    expected = os.environ.get("UED_OWNER_TOKEN", "")
+    if len(expected) < 32:
+        return jsonify(error="Chưa bật sao lưu cá nhân trên máy chủ."), 503
+    auth = request.headers.get("Authorization", "")
+    if not hmac.compare_digest(auth.encode(), ("Bearer " + expected).encode()):
+        return jsonify(error="Khóa cá nhân không hợp lệ."), 403
+    if db.db_status()["backend"] != "mongodb_atlas":
+        return jsonify(error="Chưa kết nối Atlas."), 503
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error="Yêu cầu không hợp lệ."), 400
+    collection = db.get_collection("personal_snapshots")
+    if data.get("action") == "save":
+        snapshot = data.get("snapshot")
+        if not isinstance(snapshot, dict) or snapshot.get("app") != "UED Calculate" or not isinstance(snapshot.get("stores"), dict):
+            return jsonify(error="Bản sao không hợp lệ."), 400
+        encoded = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded.encode()) > 3 * 1024**2:
+            return jsonify(error="Bản sao quá 3 MB. Hãy dùng Xuất JSON."), 413
+        item = {"savedAt": datetime.now(timezone.utc).isoformat(), "body": encoded}
+        collection.update_one({"_id": "owner"},
+            {"$push": {"history": {"$each": [item], "$slice": -2}}},
+            upsert=True)
+        response = jsonify(savedAt=item["savedAt"])
+    elif data.get("action") == "download":
+        history = (collection.find_one({"_id": "owner"}) or {}).get("history", [])
+        index = 2 if data.get("previous") is True else 1
+        if len(history) < index:
+            return jsonify(error="Chưa có bản sao này."), 404
+        response = Response(history[-index]["body"], mimetype="application/json")
+    else:
+        return jsonify(error="Thao tác không hợp lệ."), 400
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
 @app.route('/api/programs')
 def api_programs():
     return jsonify(roadmap.list_programs())
@@ -816,7 +874,9 @@ def _run_ocr_file(path, mode):
             return payload
 
         def _build_schedule_payload(target_mode, words, detection, auto_detected=False):
-            parsed = schedule_ocr.parse_exam(words) if target_mode == "exam" else schedule_ocr.parse_timetable(words)
+            parsed = schedule_ocr.parse_portal_grid(ocr_path, words, target_mode) or (schedule_ocr.parse_exam(words) if target_mode == "exam" else schedule_ocr.parse_timetable(words))
+            if parsed.get("faculty_courses"):
+                parsed["faculty_courses"] = schedule_ocr.attach_catalog(parsed["faculty_courses"])
             parsed["rows"] = schedule_ocr.attach_catalog(parsed.get("rows") or [])
             payload = {
                 "success": True,

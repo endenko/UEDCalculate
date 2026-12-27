@@ -76,7 +76,7 @@ export async function renderSemesters(container, navigate) {
                 html: `
                     <form id="semForm" class="stack">
                         <div class="form-grid">
-                            <div class="field"><label>Năm học (vd: 2024-2025)</label><input class="input tabular" id="sfYear" required value="2025-2026" pattern="\\d{4}-\\d{4}" /></div>
+                            <div class="field"><label>Năm học (vd: 2024-2025)</label><input class="input tabular" id="sfYear" required value="${esc(semesters.find(s => s.isCurrent)?.academicYear || sortedYears[0]?.name || '')}" pattern="\\d{4}-\\d{4}" /></div>
                             <div class="field"><label>Học kỳ</label>
                                 <select class="select" id="sfType">
                                     <option value="1">Học kỳ 1</option>
@@ -97,7 +97,14 @@ export async function renderSemesters(container, navigate) {
                 onMount: (root) => {
                     root.querySelector('#semForm').onsubmit = async (ev) => {
                         ev.preventDefault();
-                        const sem = await ensureSemesterExists(root.querySelector('#sfYear').value.trim(), root.querySelector('#sfType').value);
+                        const year = root.querySelector('#sfYear').value.trim();
+                        const type = root.querySelector('#sfType').value;
+                        const [start, end] = year.split('-').map(Number);
+                        if (end !== start + 1) return toast('Năm kết thúc phải liền sau năm bắt đầu.', 'warning');
+                        if (semesters.some(s => s.academicYear === year && String(s.semesterType) === type)) {
+                            return toast('Học kỳ đã tồn tại. Chọn Sửa để cập nhật ngày và số tuần.', 'warning');
+                        }
+                        const sem = await ensureSemesterExists(year, type);
                         const stDate = root.querySelector('#sfStart').value;
                         if (stDate) sem.weekStartDate = stDate;
                         sem.totalWeeks = Number(root.querySelector('#sfWeeks').value) || 16;

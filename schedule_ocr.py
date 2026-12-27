@@ -316,7 +316,7 @@ def parse_exam(words) -> dict:
                 break
 
         gio = ""
-        for part in cells.get("gio", []) + ([joined] if header_i is None else []):
+        for part in cells.get("gio", []) + [joined]:
             found = re.search(r"(\d{1,2})\s*[:h]\s*(\d{2})", part, re.IGNORECASE)
             if found:
                 hh, mm = int(found.group(1)), int(found.group(2))
@@ -693,3 +693,112 @@ def attach_catalog(rows):
             item["confidence"] = min(item.get("confidence", 50), 50)
         fixed.append(item)
     return fixed
+
+
+def parse_portal_grid(path, words, mode):
+    """Decode blue portal tables before falling back to generic OCR boxes."""
+    import cv2
+    import numpy as np
+
+    image = cv2.imread(path)
+    if image is None or image.shape[1] < 1200 or image.shape[1] < image.shape[0]:
+        return None
+    blue = cv2.subtract(image[:, :, 0], image[:, :, 2]) > 55
+    width = image.shape[1]
+    anchors = sorted((w for w in words if re.fullmatch(r"\d{8}", _text(w))
+                      and w["x"] < width * .25), key=lambda w: w["y"])
+    if not anchors:
+        return None
+    top = int(anchors[0]["y"])
+    bands = np.flatnonzero(blue[:top].mean(axis=1) > .72)
+    if not len(bands):
+        return None
+    bottom = int(bands[-1])
+    scale = width / 1780
+    rows = []
+    nam, ky = _term_from_blob(_blob(words))
+    result = dict(rows=rows, nam_hoc=nam, hoc_ky=ky,
+                  warnings=["Hãy đối chiếu mã, nhóm, phòng và giờ với ảnh trước khi lưu."])
+
+    def cell(left, right):
+        return " ".join(_text(w) for w in sorted(line, key=lambda w: w["x"]) if left <= w["x"] < right)
+
+    if mode == "timetable":
+        # The final header line has 6 descriptive columns, 15 periods,
+        # lecturer and room, then one cell per week. Cell widths vary.
+        for y in reversed(bands[-6:]):
+            edges = np.flatnonzero(np.diff(np.r_[False, blue[y], False])).reshape(-1, 2)
+            cols = [(int(a), int(b)) for a, b in edges if b-a > 6*scale]
+            if 30 <= len(cols) <= 53 and cols[4][1]-cols[4][0] > width*.15 and cols[21][1]-cols[21][0] > width*.04:
+                break
+        else:
+            return None
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        date = re.search(r"\b(\d{2})[-/](\d{2})[-/](\d{4})\b", " ".join(map(_text, words)))
+        result["week_start"] = _iso_date("-".join(date.groups())) if date else ""
+        for anchor in anchors:
+            cy = round(anchor["y"])
+            line = [w for w in words if abs(w["y"]-cy) < 9*scale]
+            day = _day(cell(*cols[0]))
+            if not day:
+                continue
+
+            def marked(columns):
+                radius = max(3, round(6*scale))
+                return [i for i, (a, b) in enumerate(columns, 1)
+                        if np.count_nonzero(gray[max(0,cy-radius):cy+radius, a+1:b-1] < 150) >= max(3, 6*scale*scale)]
+
+            periods, weeks = marked(cols[6:21]), marked(cols[23:])
+            for start, end, span in period_span(periods) or [("", "", [])]:
+                rows.append(dict(ma_hp=_text(anchor), ten_mon=cell(*cols[4]), thu=day,
+                                 nhom=cell(*cols[2]), si_so=cell(*cols[3]), tiet=span, tuan=weeks,
+                                 giang_vien=cell(*cols[21]), phong=cell(*cols[22]),
+                                 buoi=("Sáng" if span[0] <= 6 else "Chiều" if span[0] <= 12 else "Tối") if span else cell(*cols[5]),
+                                 start=start, end=end, confidence=75, validation_status="needs_review",
+                                 missing_fields=[] if weeks and span else ["tiết/tuần"]))
+    elif mode == "exam":
+        # The second blue table lists faculty-arranged courses without dates.
+        later = np.flatnonzero(blue[top:].mean(axis=1) > .72)
+        stop = top + int(later[0]) if len(later) else len(blue)
+        if not any("nhom" in normalize(_text(w)) for w in words if bottom-45*scale < w["y"] <= bottom):
+            return None
+        group_lines = sorted((w for w in words if bottom < w["y"] < stop and
+                              .575*width <= w["x"] < .633*width), key=lambda w: w["y"])
+        # Use row boundaries, not nearest centres: a wrapped group can be
+        # much taller than an adjacent one-line exam.
+        lower = bottom
+        for anchor in anchors:
+            cy = anchor["y"]
+            if cy >= stop:
+                line = [w for w in words if abs(w["y"]-cy) < 9*scale]
+                info = cell(width*.51, width).split(maxsplit=1)
+                if info and info[0].isdigit():
+                    result.setdefault("faculty_courses", []).append(dict(
+                        ma_hp=_text(anchor), ten_mon=cell(width*.138, width*.41),
+                        nhom=cell(width*.41,width*.51), tin_chi=int(info[0]),
+                        hinh_thuc=info[1] if len(info)>1 else ""))
+                continue
+            line = [w for w in words if abs(w["y"]-cy) < 9*scale]
+            def field(a,b):
+                return cell(width*a, width*b)
+            stamp = field(.46,.54)
+            date = re.search(r"(\d{2})[-/. ](\d{2})[-/.](\d{4})", stamp)
+            time = re.search(r"\d{1,2}:\d{2}", stamp)
+            if not date or not time:
+                continue
+            day = "-".join(date.groups())
+            upper = max(cy+10*scale, 2*cy-lower)
+            groups = [w for w in group_lines if lower <= w["y"] < upper]
+            lower = upper
+            method = field(.40,.46)
+            if re.fullmatch(r"t. lu.n", normalize(method)):
+                method = "Tự luận"
+            elif normalize(method) == "bao cao":
+                method = "Báo cáo"
+            rows.append(dict(ma_hp=_text(anchor), ten_mon=field(.206,.40), hinh_thuc=method,
+                             gio=time.group(), ngay=day, iso_date=_iso_date(day), ky_thi=_detect_exam_type(_blob(words)),
+                             buoi="Sáng" if int(time.group().split(":")[0]) < 12 else "Chiều",
+                             nhom="".join(map(_text, groups)), nhom_thi=field(.633,.69), phong=field(.69,.757),
+                             hoan=field(.757,.835), ly_do=field(.835,.861), duyet=field(.861,.919),
+                             ngay_duyet=field(.919,1), confidence=70, validation_status="needs_review"))
+    return result if rows else None

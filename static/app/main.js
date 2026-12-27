@@ -10,7 +10,7 @@ import { renderDashboard } from './views/dashboard.js';
 import { renderOcrCenter } from './views/ocr-center.js';
 import { renderTimetable } from './views/timetable.js';
 import { renderExams } from './views/exams.js';
-import { renderSemesters } from './views/semesters.js';
+import { renderSemesters } from './views/semesters.js?v=nav14';
 import { renderGrades } from './views/grades.js';
 import { renderSimulator } from './views/simulator.js';
 import { renderRoadmap } from './views/roadmap.js';
@@ -19,9 +19,13 @@ import { renderReminders } from './views/reminders.js';
 import { renderSettings } from './views/settings.js';
 import { renderStudyHub } from './views/study-hub.js';
 import { renderCampusMap } from './views/campus-map.js';
-import { renderCreditPlanner } from './views/credit-planner.js';
+import { renderCreditPlanner } from './views/credit-planner.js?v=nav14';
+
+import { renderNews, renderConduct } from './views/student.js?v=nav14';
 
 const ROUTES = {
+    conduct: { title: 'Điểm rèn luyện', render: renderConduct },
+    news: { title: 'Tin tức UED', render: renderNews },
     dashboard: { title: 'Tổng quan học tập', render: renderDashboard },
     timetable: { title: 'Thời khóa biểu', render: renderTimetable },
     exams: { title: 'Lịch thi & Hạn', render: renderExams },
@@ -55,16 +59,19 @@ async function navigate(route, params = {}, pushHash = true) {
         el.classList.toggle('active', r === key);
     });
 
-    const container = document.getElementById('viewContainer');
-    container.scrollTop = 0;
+    // Isolate asynchronous renders so a slow previous view cannot replace the active one.
+    const previous = document.getElementById('viewContainer');
+    const container = previous.cloneNode(false);
+    container.innerHTML = '<div class="card" role="status">Đang mở ' + esc(meta.title) + '…</div>';
+    previous.replaceWith(container);
     window.scrollTo({ top: 0, behavior: 'instant' });
     try {
         await meta.render(container, navigate, params);
     } catch (err) {
         console.error('[UED Calculate] Render error:', err);
-        container.innerHTML = `<div class="card error-strip">Lỗi hiển thị trang: ${String(err.message || err)}</div>`;
+        container.innerHTML = `<div class="card error-strip">Lỗi hiển thị trang: ${esc(String(err.message || err))}</div>`;
     }
-    renderIcons(container);
+    if (container.isConnected) renderIcons(container);
 }
 
 function updateNetworkStatus() {
@@ -112,8 +119,19 @@ async function openGlobalSearch() {
         { label: 'Tính điểm dự kiến (What-if)', sub: 'Mô phỏng CPA & tốt nghiệp', route: 'simulator', ic: 'calculator' },
         { label: 'Tiến độ CTĐT & Đăng ký học phần', sub: 'Đối chiếu 68 ngành UED', route: 'roadmap', ic: 'map' },
         { label: 'Sắp xếp tín chỉ & Gợi ý môn học', sub: 'Xếp đều TC, học lại, cải thiện CPA', route: 'planner', ic: 'sliders-horizontal' },
+        { label: 'Phiếu điểm rèn luyện', sub: 'Minh chứng, in PDF', route: 'conduct', ic: 'clipboard-check' },
+        { label: 'Tin tức UED', sub: 'Thông báo, CTSV', route: 'news', ic: 'newspaper' },
         { label: 'Cá nhân, ĐRL & Sao lưu JSON', sub: 'Thông báo, dữ liệu cục bộ', route: 'settings', ic: 'settings' },
     ];
+    for (const [route, meta] of Object.entries(ROUTES)) {
+        if (!shortcuts.some(item => item.route === route)) {
+            shortcuts.push({ route, label: meta.title, sub: 'Mở chức năng', ic: 'arrow-right' });
+        }
+    }
+    for (const item of shortcuts) {
+        const nav = document.querySelector(`.sidebar [data-route="${item.route}"]`);
+        item.alias = nav?.textContent.trim() || '';
+    }
     const fold = (s) => String(s || '').replace(/đ/g, 'd').replace(/Đ/g, 'D').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 
     openModal({
@@ -134,6 +152,13 @@ async function openGlobalSearch() {
                 const q = fold(rawQ);
                 const hits = [];
 
+                const rank = s => fold(s.label).startsWith(q) || fold(s.alias).startsWith(q) ? 0 :
+                    fold(s.label + ' ' + s.alias).includes(q) ? 1 : 2;
+                shortcuts.filter(s => !q || fold([s.label, s.alias, s.sub].join(' ')).includes(q))
+                    .sort((a,b) => rank(a) - rank(b)).forEach((s) => {
+                    hits.push({ label: s.label, sub: s.sub, ic: s.ic, badge: 'Màn hình', go: () => navigate(s.route, s.params || {}) });
+                });
+
                 if (rawQ.length >= 2) {
                     const dec = decodeUedRoom(rawQ);
                     if (dec.matched) {
@@ -146,10 +171,6 @@ async function openGlobalSearch() {
                         });
                     }
                 }
-
-                shortcuts.filter((s) => !q || fold(s.label + ' ' + s.sub).includes(q)).slice(0, q ? 6 : 8).forEach((s) => {
-                    hits.push({ label: s.label, sub: s.sub, ic: s.ic, badge: 'Màn hình', go: () => navigate(s.route, s.params || {}) });
-                });
 
                 if (q) {
                     classes.filter((c) => fold(`${c.courseName} ${c.courseCode} ${c.classroom}`).includes(q)).slice(0, 4).forEach((c) => {
@@ -191,6 +212,12 @@ async function openGlobalSearch() {
                     };
                 });
             };
+            inp.addEventListener('keydown', event => {
+                if (event.key === 'Enter' && !event.isComposing) {
+                    event.preventDefault();
+                    listEl.querySelector('[data-gs-i]')?.click();
+                }
+            });
             inp.addEventListener('input', draw);
             draw();
             setTimeout(() => inp.focus(), 40);
@@ -213,6 +240,25 @@ async function boot() {
     // 2. Bind navigation buttons & Global Quick Search (Ctrl+K)
     document.querySelectorAll('[data-route]').forEach((el) => {
         el.addEventListener('click', () => navigate(el.dataset.route));
+    });
+    document.getElementById('mobileMenu')?.addEventListener('click', () => {
+        const links = [...document.querySelectorAll('.sidebar [data-route]')];
+        openModal({
+            title: 'Tất cả chức năng',
+            html: '<div class="stack">' + links.map(link => {
+                const key = link.dataset.route;
+                const current = key === activeRoute ? 'active' : '';
+                return `<button class="nav-item ${current}" data-mobile-route="${key}">${link.innerHTML}</button>`;
+            }).join('') + '</div>',
+            onMount(root) {
+                root.querySelectorAll('[data-mobile-route]').forEach(button => {
+                    button.onclick = () => {
+                        closeModal();
+                        navigate(button.dataset.mobileRoute);
+                    };
+                });
+            },
+        });
     });
     document.getElementById('btnGlobalSearch')?.addEventListener('click', () => openGlobalSearch());
     window.addEventListener('keydown', (ev) => {

@@ -598,13 +598,6 @@ def program_courses(nganh: str) -> list[dict]:
 
 def query_courses(q: str = "", khoa: str = "", nganh: str = "", limit: int = 30, offset: int = 0) -> tuple[int, list[dict]]:
     hp_col = get_collection("hoc_phan")
-    if q:
-        hits = search_subjects(q, limit=min(100, offset + limit), khoa=khoa or None)
-        if nganh:
-            allowed = set(hp_col.distinct("ten_mon", {"nganh": nganh}))
-            hits = [h for h in hits if h["ten_mon"] in allowed]
-        return len(hits), hits[offset: offset + limit]
-
     flt: dict = {"nganh": {"$ne": "Danh sách gốc (repo)"}}
     if khoa:
         flt["$or"] = [{"khoa": khoa}, {"khoa_cu": khoa}]
@@ -636,8 +629,20 @@ def query_courses(q: str = "", khoa: str = "", nganh: str = "", limit: int = 30,
         if ng and ng not in g["programs"]:
             g["programs"].append(ng)
     ordered = sorted(grouped.values(), key=lambda x: x["ten_mon"])
-    for item in ordered:
-        item["programs"] = item["programs"][:6]
+    if q:
+        from utils import normalize
+        from rapidfuzz import fuzz
+        key = normalize(q)
+        def rank(item):
+            name = normalize(item["ten_mon"])
+            code = normalize(item["ma_hp"])
+            if key in (name, code):
+                return 102
+            if key in name or key in code:
+                return 101
+            return 0 if key.isdigit() else fuzz.WRatio(key, name)
+        scored = [(rank(item), item) for item in ordered]
+        ordered = [item for score, item in sorted(scored, key=lambda pair: -pair[0]) if score >= 86]
     return len(ordered), ordered[offset: offset + limit]
 
 
