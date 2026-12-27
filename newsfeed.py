@@ -7,6 +7,7 @@ nhúng plugin Page chính thức.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import html
 import json
 import os
@@ -112,6 +113,7 @@ def build_board(posts: list[dict]) -> dict:
             "title": title,
             "url": link,
             "excerpt": excerpt,
+            "student_affairs": "công tác sinh viên" in (title+" "+text).lower() or "ctsv" in text.lower(),
             "category": key,
             "category_label": label,
         }
@@ -190,13 +192,19 @@ def _fetch_wp() -> list[dict]:
             seen.add(pid)
             posts.append(post)
 
-    chunk = _wp_get({"per_page": PER_PAGE, "page": 1})
-    add(chunk)
-    for cat, size in _NOTICE_CATEGORIES:
-        try:
-            add(_wp_get({"categories": cat, "per_page": size}))
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError):
-            continue
+    queries = [{"per_page": PER_PAGE, "page": 1},
+               {"search": "Công tác sinh viên", "per_page": 10}]
+    queries.extend({"categories": cat, "per_page": size} for cat, size in _NOTICE_CATEGORIES)
+    # Bound latency on Lambda. A failure in one category should not hide the others.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(_wp_get, query) for query in queries]
+        for future in futures:
+            try:
+                add(future.result())
+            except (OSError, ValueError):
+                continue
+    if not posts:
+        raise ValueError("Không tải được bản tin UED")
     posts.sort(key=lambda p: p.get("date") or "", reverse=True)
     return posts
 
@@ -206,7 +214,7 @@ def _wp_get(params: dict) -> list:
     query = {"_fields": "id,date,link,title,excerpt,content", **params}
     url = WP_POSTS + "?" + urlencode(query)
     req = urllib.request.Request(url, headers={"User-Agent": "UEDCalculateGrade/1.0 (public bulletin; +https://ued.udn.vn/)"})
-    with urllib.request.urlopen(req, timeout=12) as resp:
+    with urllib.request.urlopen(req, timeout=7) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 

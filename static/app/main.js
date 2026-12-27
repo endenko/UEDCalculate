@@ -21,7 +21,11 @@ import { renderStudyHub } from './views/study-hub.js';
 import { renderCampusMap } from './views/campus-map.js';
 import { renderCreditPlanner } from './views/credit-planner.js';
 
+import { renderNews, renderConduct } from './views/student.js';
+
 const ROUTES = {
+    conduct: { title: 'Điểm rèn luyện', render: renderConduct },
+    news: { title: 'Tin tức UED', render: renderNews },
     dashboard: { title: 'Tổng quan học tập', render: renderDashboard },
     timetable: { title: 'Thời khóa biểu', render: renderTimetable },
     exams: { title: 'Lịch thi & Hạn', render: renderExams },
@@ -112,6 +116,8 @@ async function openGlobalSearch() {
         { label: 'Tính điểm dự kiến (What-if)', sub: 'Mô phỏng CPA & tốt nghiệp', route: 'simulator', ic: 'calculator' },
         { label: 'Tiến độ CTĐT & Đăng ký học phần', sub: 'Đối chiếu 68 ngành UED', route: 'roadmap', ic: 'map' },
         { label: 'Sắp xếp tín chỉ & Gợi ý môn học', sub: 'Xếp đều TC, học lại, cải thiện CPA', route: 'planner', ic: 'sliders-horizontal' },
+        { label: 'Phiếu điểm rèn luyện', sub: 'Minh chứng, in PDF', route: 'conduct', ic: 'clipboard-check' },
+        { label: 'Tin tức UED', sub: 'Thông báo, CTSV', route: 'news', ic: 'newspaper' },
         { label: 'Cá nhân, ĐRL & Sao lưu JSON', sub: 'Thông báo, dữ liệu cục bộ', route: 'settings', ic: 'settings' },
     ];
     const fold = (s) => String(s || '').replace(/đ/g, 'd').replace(/Đ/g, 'D').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();

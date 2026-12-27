@@ -24,7 +24,7 @@ export async function renderExams(container, navigate, params = {}) {
     const semesters = await getAll('semesters');
     const curSem = await getCurrentSemester();
     const state = {
-        semesterId: curSem?.semesterId || semesters[0]?.semesterId || '',
+        semesterId: params.semesterId || curSem?.semesterId || semesters[0]?.semesterId || '',
         view: 'list', // list | countdown | week | month
         filter: 'all', // all | exam | task
         monthDate: new Date(),
@@ -67,6 +67,13 @@ export async function renderExams(container, navigate, params = {}) {
                         <div class="field"><label>Ngày thi *</label><input class="input tabular" type="date" id="exDate" required value="${esc(item.examDate || '')}" /></div>
                         <div class="field"><label>Giờ bắt đầu *</label><input class="input tabular" type="time" id="exTime" required value="${esc(item.startTime || '07:30')}" /></div>
                         <div class="field"><label>Phòng thi ${item.classroom ? (() => { const d = decodeUedRoom(item.classroom); return d.matched ? `<span style="color:var(--blue);font-weight:600;">(${esc(d.buildingCode)}${d.floor ? ` · Tầng ${d.floor}` : ''})</span>` : ''; })() : ''}</label><div class="row" style="gap:6px;flex-wrap:nowrap;"><input class="input" id="exRoom" value="${esc(item.classroom || '')}" placeholder="D5-104" style="flex:1;" />${existing && item.classroom ? `<button type="button" class="btn btn-soft btn-sm" id="btnExMap" title="Xem trên bản đồ UED">${icon('map-pin')}</button>` : ''}</div></div>
+                        <div class="field"><label>Nhóm HP</label><input class="input" id="courseGroup" value="${esc(item.courseGroup || '')}" /></div>
+                        <div class="field"><label>Nhóm thi</label><input class="input" id="examGroup" value="${esc(item.examGroup || '')}" /></div>
+                        <div class="field"><label>Buổi</label><input class="input" id="sessionLabel" value="${esc(item.sessionLabel || '')}" /></div>
+                        <div class="field"><label>Ngày đăng ký hoãn</label><input class="input" id="deferDate" value="${esc(item.deferDate || '')}" /></div>
+                        <div class="field"><label>Lý do</label><input class="input" id="deferReason" value="${esc(item.deferReason || '')}" /></div>
+                        <div class="field"><label>Trạng thái duyệt</label><input class="input" id="approval" value="${esc(item.approval || '')}" /></div>
+                        <div class="field"><label>Ngày duyệt</label><input class="input" id="approvalDate" value="${esc(item.approvalDate || '')}" /></div>
                         <div class="field"><label>Số báo danh (SBD)</label><input class="input tabular" id="exSbd" value="${esc(item.sbd || '')}" /></div>
                         <div class="field"><label>Hình thức thi</label><input class="input" id="exMethod" value="${esc(item.examMethod || '')}" placeholder="Trắc nghiệm / Tự luận / Thực hành" /></div>
                         <div class="field"><label>Trạng thái</label>
@@ -144,6 +151,13 @@ export async function renderExams(container, navigate, params = {}) {
                         examDate: root.querySelector('#exDate').value,
                         startTime: root.querySelector('#exTime').value,
                         classroom: root.querySelector('#exRoom').value.trim(),
+                        courseGroup: root.querySelector('#courseGroup').value.trim(),
+                        examGroup: root.querySelector('#examGroup').value.trim(),
+                        sessionLabel: root.querySelector('#sessionLabel').value.trim(),
+                        deferDate: root.querySelector('#deferDate').value.trim(),
+                        deferReason: root.querySelector('#deferReason').value.trim(),
+                        approval: root.querySelector('#approval').value.trim(),
+                        approvalDate: root.querySelector('#approvalDate').value.trim(),
                         sbd: root.querySelector('#exSbd').value.trim(),
                         examMethod: root.querySelector('#exMethod').value.trim(),
                         status: root.querySelector('#exStatus').value,
@@ -168,6 +182,7 @@ export async function renderExams(container, navigate, params = {}) {
         const exams = examsAll
             .filter((e) => !state.semesterId || e.semesterId === state.semesterId)
             .sort((a, b) => (a.examDate + (a.startTime || '')).localeCompare(b.examDate + (b.startTime || '')));
+        const faculty = sem?.facultyCourses || [];
         const semClasses = classesAll.filter((c) => !state.semesterId || c.semesterId === state.semesterId);
         const conflictsMap = detectExamConflictsWithTimetable(exams, semClasses, sem?.weekStartDate || '');
         const tasks = remindersAll.filter((r) => !r.isCompleted);
@@ -253,6 +268,13 @@ export async function renderExams(container, navigate, params = {}) {
 
         container.querySelector('#btnOcrExam').onclick = () => navigate('ocr', { type: 'exam' });
         container.querySelector('#btnExIcs').onclick = () => exportIcsCalendar(state.semesterId).then(() => toast('Đã xuất file lịch .ics!', 'success'));
+        if (faculty.length) {
+            const panel = document.createElement('details');
+            panel.className = 'card';
+            panel.innerHTML = `<summary>Khoa bố trí · ${faculty.length} học phần chưa có lịch</summary>
+                ${faculty.map(c=>`<p>${esc(c.ma_hp)} · ${esc(c.ten_mon)} · Nhóm ${esc(c.nhom)} · ${esc(c.tin_chi)} TC · ${esc(c.hinh_thuc)}</p>`).join('')}`;
+            container.prepend(panel);
+        }
         container.querySelector('#btnAddEx').onclick = () => openExamModal(null);
         container.querySelector('#exSemSel').onchange = (e) => { state.semesterId = e.target.value; paint(); };
         container.querySelectorAll('[data-flt]').forEach((b) => { b.onclick = () => { state.filter = b.dataset.flt; paint(); }; });
@@ -389,7 +411,7 @@ export async function renderExams(container, navigate, params = {}) {
                         <span>${e.status === 'completed' ? 'XONG' : esc(cd.unit || '')}</span>
                     </div>
                     <div style="flex:1;min-width:0;">
-                        <div class="xs fw-800" style="color:${boxClass === 'red' ? 'var(--red)' : (boxClass === 'orange' ? '#B46A0D' : 'var(--blue)')};text-transform:uppercase;letter-spacing:0.04em;">${esc(e.examType || 'Cuối kỳ')}</div>
+                        <div class="xs fw-800" style="color:${boxClass === 'red' ? 'var(--red)' : (boxClass === 'orange' ? '#B46A0D' : 'var(--blue)')};text-transform:uppercase;letter-spacing:0.04em;">${esc(e.examType || 'Cuối kỳ')} · ${esc(e.sessionLabel||'')} ${e.examGroup?' · Nhóm thi '+esc(e.examGroup):''}</div>
                         <div class="fw-800" style="font-size:16px;">${esc(e.courseName)}</div>
                         <div class="small muted tabular">${esc(e.examDate)} · ${esc(e.startTime || '—')} · ${esc(e.classroom || '—')}${e.sbd ? ` · SBD ${esc(e.sbd)}` : ''}${e.examMethod ? ` · ${esc(e.examMethod)}` : ''}</div>
                         ${warns.map((w) => `<div class="warn-strip" style="margin-top:8px;padding:6px 10px;">${icon('alert-triangle')}<span>${esc(w)}</span></div>`).join('')}

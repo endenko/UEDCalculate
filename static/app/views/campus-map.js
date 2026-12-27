@@ -140,39 +140,12 @@ export async function renderCampusMap(container, navigate, params = {}) {
             <div class="grid grid-2" style="align-items:start;margin-bottom:18px;">
                 <div class="card" style="padding:12px;">
                     ${state.view === 'svg' ? `
-                        <div class="campus-svg-wrap">
-                            <svg viewBox="0 0 800 485" class="campus-svg" role="img" aria-label="Sơ đồ khuôn viên Trường Đại học Sư phạm Đà Nẵng">
-                                <rect x="0" y="0" width="800" height="485" rx="18" fill="var(--muted)" />
-                                <!-- Main central walkways -->
-                                <rect x="382" y="150" width="36" height="250" rx="6" fill="#CBD5E1" opacity="0.65" />
-                                <rect x="275" y="220" width="250" height="26" rx="6" fill="#CBD5E1" opacity="0.65" />
-                                <rect x="275" y="142" width="250" height="20" rx="6" fill="#CBD5E1" opacity="0.5" />
-                                <!-- Green tree accents -->
-                                <circle cx="300" cy="315" r="14" fill="#16A085" opacity="0.35" />
-                                <circle cx="500" cy="315" r="14" fill="#16A085" opacity="0.35" />
-                                <circle cx="300" cy="180" r="11" fill="#16A085" opacity="0.35" />
-                                <circle cx="500" cy="180" r="11" fill="#16A085" opacity="0.35" />
-                                <!-- Ton Duc Thang street -->
-                                <rect x="0" y="440" width="800" height="45" fill="#334155" />
-                                <line x1="20" y1="462" x2="780" y2="462" stroke="#FFE45C" stroke-width="2" stroke-dasharray="14 10" />
-                                <text x="400" y="468" text-anchor="middle" fill="#FFFFFF" font-size="13" font-weight="700">ĐƯỜNG TÔN ĐỨC THẮNG (459)</text>
-
-                                ${UED_BUILDINGS.map((b) => {
-                                    const active = b.id === activeBuilding.id;
-                                    const m = b.map;
-                                    const cx = m.x + m.w / 2;
-                                    const cy = m.y + m.h / 2;
-                                    return `
-                                        <g class="campus-zone ${active ? 'active' : ''}" data-bldg="${esc(b.id)}" tabindex="0" role="button" aria-label="${esc(b.name)}">
-                                            <rect x="${m.x}" y="${m.y}" width="${m.w}" height="${m.h}" rx="14" fill="${m.color}" />
-                                            <text x="${cx}" y="${cy - 6}" text-anchor="middle" fill="${m.textColor}" font-size="${b.id === 'GATE' ? 13 : 17}" font-weight="800">${esc(b.code)}</text>
-                                            <text x="${cx}" y="${cy + 14}" text-anchor="middle" fill="${m.textColor}" font-size="11" font-weight="600" opacity="0.94">${esc(b.name.length > 26 ? b.name.slice(0, 25) + '…' : b.name)}</text>
-                                        </g>
-                                    `;
-                                }).join('')}
-                            </svg>
+                        <div class="real-map">
+                            <img src="/static/campus.webp" alt="Sơ đồ UED, 459 Tôn Đức Thắng" width="587" height="522">
+                            ${[['A',51,55],['B',70,58],['C',37,46],['DORM',28,38],['LIB',41,33],['SPORT',51,39],['GATE',42,72]].map(([id,x,y]) =>
+                                `<button class="map-pin ${activeBuildingId===id?'lit':''}" style="left:${x}%;top:${y}%" data-bldg="${id}" aria-label="Khu ${id}"></button>`).join('')}
                         </div>
-                        <div class="xs muted" style="margin-top:8px;text-align:center;">Sơ đồ trực quan minh họa vị trí tương đối các khu nhà UED — chạm vào từng khu để xem chi tiết &amp; chỉ dẫn từ cổng chính.</div>
+                        <a class="btn btn-outline btn-sm" href="/static/campus.webp" target="_blank" rel="noopener">Xem ảnh gốc</a> · Chạm điểm sáng để xem khu vực.
                     ` : (navigator.onLine ? `
                         <iframe title="Bản đồ OpenStreetMap UED Đà Nẵng" src="${esc(osmEmbedUrl())}"
                             style="width:100%;height:380px;border:0;border-radius:14px;" loading="lazy"></iframe>

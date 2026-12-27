@@ -165,6 +165,18 @@ def academic_courses():
         limit, offset = 30, 0
 
     total, items = db.query_courses(q=q, khoa=khoa, nganh=nganh, limit=limit, offset=offset)
+    plans = roadmap.load_plans()
+    for course in items:
+        course["details"] = []
+        for program in course.get("programs", []):
+            plan = plans.get(program) or {}
+            matches = [c for c in plan.get("courses", []) if course["ma_hp"] and c.get("ma_hp") == course["ma_hp"]]
+            for match in matches:
+                course["details"].append({
+                    "program": program, "term": match.get("hoc_ky"), "kind": match.get("loai"),
+                    "group": match.get("nhom"), "credits": match.get("tin_chi"),
+                    "cohort": plan.get("khoa_tuyen_sinh"), "source": plan.get("nguon"),
+                })
 
     return jsonify({
         "success": True,

@@ -5,7 +5,7 @@
  */
 import {
     clearAllStores, ensureBootstrap, getProfile, getSettings,
-    loadDemoData, putItem,
+    loadDemoData, putItem, exportAllData,
 } from '../db.js';
 import { ruleForCohort, ruleLabel } from '../calc-engine.js';
 import {
@@ -29,9 +29,14 @@ export async function renderSettings(container, navigate) {
                 </div>
                 <span class="badge badge-yellow">${icon('shield-check')} Local-first</span>
             </div>
-            <div class="small" style="opacity:0.9;margin-top:6px;">Dữ liệu học tập chỉ lưu trên thiết bị của bạn (IndexedDB). Không bắt buộc đăng ký tài khoản.</div>
+            <div class="small" style="opacity:0.9;margin-top:6px;">Mặc định lưu trên thiết bị. Chỉ gửi bản sao lên Atlas khi bạn chọn sao lưu cá nhân.</div>
         </section>
 
+        <div class="row" style="margin-bottom:16px;flex-wrap:wrap">
+            <button class="btn btn-soft" data-go="conduct">Phiếu rèn luyện</button>
+            <button class="btn btn-soft" data-go="news">Tin tức UED</button>
+            <button class="btn btn-outline" id="btnOpenDrl">Tính nhanh ĐRL</button>
+        </div>
         <!-- Quick Nav Cards for Mobile -->
         <div class="grid grid-3" style="margin-bottom:16px;gap:10px;">
             <button class="kpi-card" data-go="ocr"><div class="kpi-label">${icon('scan-text')} OCR thông minh</div><div class="xs muted">TKB, lịch thi, bảng điểm, CPA</div></button>
@@ -108,24 +113,21 @@ export async function renderSettings(container, navigate) {
                         <button class="btn btn-outline btn-sm" id="btnRestoreSnap">${icon('history')} Khôi phục tạm</button>
                         <button class="btn btn-outline btn-sm" id="btnLoadDemo">${icon('database')} Nạp mẫu thử</button>
                     </div>
+                    <details><summary>Sao lưu cá nhân trên MongoDB Atlas</summary>
+                        <p class="small">Dành cho chủ ứng dụng. Dùng khóa riêng do bạn cấu hình trên máy chủ. Lưu hai bản gần nhất, tối đa 3 MB mỗi bản. Tải về rồi chọn Nhập JSON để khôi phục.</p>
+                        <input class="input" type="password" autocomplete="off" id="ownerKey" aria-label="Khóa sao lưu cá nhân" placeholder="Khóa sao lưu cá nhân">
+                        <div class="row" style="flex-wrap:wrap;margin-top:10px">
+                            <button class="btn btn-soft" data-backup="save">Lưu lên Atlas</button>
+                            <button class="btn btn-outline" data-backup="download">Tải bản mới</button>
+                            <button class="btn btn-outline" data-backup="previous">Tải bản trước</button>
+                        </div><p id="cloudState" role="status"></p>
+                    </details>
                     <button class="btn btn-danger btn-sm" id="btnClearAll">${icon('trash-2')} Xóa toàn bộ dữ liệu trên máy</button>
                     <div class="xs muted">Chế độ mẫu thử chỉ nạp khi bạn tự bấm để trải nghiệm thử biểu đồ; có thể xóa bất cứ lúc nào.</div>
                 </section>
             </div>
         </div>
 
-        <!-- Preserved UED Utilities: DRL TT16 & Official Newsfeed -->
-        <div class="grid grid-2" style="margin-top:16px;">
-            <section class="card">
-                <div class="card-title"><span>Tính Điểm rèn luyện (TT 16/2015)</span></div>
-                <p class="small muted" style="margin-top:0;">Giữ nguyên bộ tính 5 tiêu chí kèm xử lý hạ bậc kỷ luật từ CaculateGradeUED.</p>
-                <button class="btn btn-soft btn-sm" id="btnOpenDrl">${icon('clipboard-check')} Mở máy tính ĐRL</button>
-            </section>
-            <section class="card">
-                <div class="card-title"><span>Tin tức UED</span><button class="btn btn-sm btn-outline" id="btnLoadNews">Tải tin</button></div>
-                <div id="uedNewsBox" class="small muted">Nhấn "Tải tin" để xem thông báo mới nhất từ ued.udn.vn.</div>
-            </section>
-        </div>
     `;
     renderIcons(container);
 
@@ -245,6 +247,41 @@ export async function renderSettings(container, navigate) {
         navigate('dashboard');
     };
 
+    const key = container.querySelector('#ownerKey');
+    const status = container.querySelector('#cloudState');
+    container.querySelectorAll('[data-backup]').forEach(btn => btn.onclick = async () => {
+        if (!window.isSecureContext || !navigator.onLine) return toast('Cần kết nối HTTPS trực tuyến.','warning');
+        if (key.value.length < 32) return toast('Nhập khóa sao lưu cá nhân.','warning');
+        const save = btn.dataset.backup === 'save';
+        if (save && !confirm('Gửi dữ liệu học tập cá nhân và minh chứng lên Atlas? Bản thứ ba cũ nhất sẽ bị thay thế.')) return;
+        const token = key.value;
+        key.value = '';
+        btn.disabled = true;
+        status.textContent = 'Đang xử lý…';
+        try {
+            const body = save ? {action:'save',snapshot:await exportAllData()} : {action:'download',previous:btn.dataset.backup==='previous'};
+            if (save) {
+                body.snapshot.stores.ocr_jobs = [];
+                body.snapshot.stores.app_settings = body.snapshot.stores.app_settings.filter(x=>x.settingId!=='news-cache');
+                if (new Blob([JSON.stringify(body.snapshot)]).size > 3*1024**2) throw Error('Bản sao quá 3 MB. Hãy dùng Xuất JSON.');
+            }
+            const res = await fetch('/api/personal/backup',{method:'POST',cache:'no-store',redirect:'error',
+                headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify(body)});
+            const result = await res.json();
+            if (!res.ok) throw Error(result.error || 'Máy chủ chưa hỗ trợ sao lưu.');
+            if (!save) {
+                if (result.app !== 'UED Calculate' || !result.stores) throw Error('Sai định dạng bản sao.');
+                const link = document.createElement('a');
+                link.href = URL.createObjectURL(new Blob([JSON.stringify(result)],{type:'application/json'}));
+                link.download = 'ued-personal.json';
+                link.click();
+                setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+            }
+            status.textContent = save?'Đã lưu lên Atlas, trừ lịch sử OCR và bộ nhớ đệm tin tức.':'Đã tải bản sao. Dữ liệu trên máy vẫn giữ nguyên.';
+        } catch (error) {status.textContent=error.message;}
+        finally {btn.disabled=false;}
+    });
+
     container.querySelector('#btnOpenDrl').onclick = () => {
         openModal({
             title: 'Tính Điểm rèn luyện (Thông tư 16/2015)',
@@ -293,18 +330,4 @@ export async function renderSettings(container, navigate) {
         });
     };
 
-    container.querySelector('#btnLoadNews').onclick = async () => {
-        const box = container.querySelector('#uedNewsBox');
-        box.textContent = 'Đang tải thông báo từ ued.udn.vn...';
-        try {
-            const res = await fetch('/api/news');
-            const json = await res.json();
-            const posts = (json.posts || []).slice(0, 5);
-            box.innerHTML = posts.length
-                ? `<div class="stack" style="gap:8px;">${posts.map((p) => `<a href="${esc(p.link)}" target="_blank" rel="noopener" style="display:block;border-bottom:1px solid var(--border);padding-bottom:6px;"><div class="fw-700">${esc(p.title)}</div><div class="xs muted">${esc(p.date || '')}</div></a>`).join('')}</div>`
-                : 'Chưa tải được bài viết mới.';
-        } catch (_e) {
-            box.textContent = 'Không thể kết nối máy chủ tin tức (có thể đang ngoại tuyến).';
-        }
-    };
 }

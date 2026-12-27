@@ -5,7 +5,7 @@
  * local-first saving in IndexedDB v5 (`credit_plans`), and 1-click apply to current semester transcript.
  */
 import { getAll, getById, getCurrentSemester, getProfile, putItem, uid } from '../db.js';
-import { esc, icon, renderIcons, semesterShortLabel, toast } from '../ui.js';
+import { openModal, closeModal, esc, icon, renderIcons, semesterShortLabel, toast } from '../ui.js';
 
 function loadStatusMeta(credits, isSummer = false) {
     if (isSummer) {
@@ -124,7 +124,7 @@ export async function renderCreditPlanner(container, navigate) {
             offlineMode = false;
             state.recommendations = json.recommendations;
             state.summary = json.summary;
-            if (overwriteSchedule || !state.semesters.length) {
+            if (overwriteSchedule) {
                 state.semesters = (json.auto_schedule || []).map((b) => ({
                     ...b,
                     courses: [...(b.courses || [])],
@@ -272,6 +272,12 @@ export async function renderCreditPlanner(container, navigate) {
                                 <div class="planner-sem-card">
                                     <div class="row-between">
                                         <div>
+                                            <div class="row">
+                                                <button class="btn btn-outline btn-sm" data-slot="${si}" data-step="-1" ${!si?'disabled':''}>↑</button>
+                                                <button class="btn btn-outline btn-sm" data-slot="${si}" data-step="1" ${si===state.semesters.length-1?'disabled':''}>↓</button>
+                                                <button class="btn btn-soft btn-sm" data-slot="${si}" data-step="0">Đổi tên</button>
+                                                <button class="btn btn-danger btn-sm" data-slot="${si}" data-step="delete">Xóa kỳ</button>
+                                            </div>
                                             <div class="fw-800">${esc(sem.label)} ${sem.is_summer ? '<span class="badge badge-yellow" style="font-size:10px;">Hè</span>' : ''}</div>
                                             <div class="xs muted tabular">${(sem.courses || []).length} học phần · Mục tiêu ≤ ${cap} TC</div>
                                         </div>
@@ -286,7 +292,7 @@ export async function renderCreditPlanner(container, navigate) {
                                                 <div style="min-width:0;flex:1;">
                                                     <div class="row" style="gap:6px;">
                                                         <span class="priority-tag ${priorityClass(c.priority)}">${esc(c.tag || 'Môn')}</span>
-                                                        <strong class="small" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(c.ten_mon)}</strong>
+                                                        <button class="btn btn-soft btn-sm" style="white-space:normal;text-align:left" data-edit-course="${si}|${ci}">${esc(c.ten_mon)} ✎</button>
                                                     </div>
                                                     <div class="xs muted tabular">${c.ma_hp ? `${esc(c.ma_hp)} · ` : ''}${c.tin_chi} TC</div>
                                                 </div>
@@ -417,6 +423,40 @@ export async function renderCreditPlanner(container, navigate) {
                 paint();
             };
         }
+        container.querySelectorAll('[data-slot]').forEach(btn => btn.onclick = () => {
+            const i = +btn.dataset.slot, step = btn.dataset.step, slots = state.semesters;
+            if (step === 'delete') {
+                if (!confirm(`Xóa ${slots[i].label} cùng ${slots[i].courses.length} môn khỏi kế hoạch? Bảng điểm được giữ nguyên.`)) return;
+                slots.splice(i,1);
+            } else if (step === '0') {
+                const name = prompt('Tên học kỳ', slots[i].label)?.trim();
+                if (!name) return;
+                slots[i].label = name;
+            } else {
+                const j = i + Number(step);
+                [slots[i],slots[j]] = [slots[j],slots[i]];
+            }
+            paint();
+        });
+        container.querySelectorAll('[data-edit-course]').forEach(btn => btn.onclick = () => {
+            const [i,j] = btn.dataset.editCourse.split('|').map(Number);
+            const sem = state.semesters[i], c = sem.courses[j];
+            openModal({title:'Sửa học phần trong kế hoạch', html:`<form class="stack" id="planEdit">
+                <label>Mã HP<input class="input" name="code" value="${esc(c.ma_hp||'')}"></label>
+                <label>Tên môn<input class="input" required name="subject" value="${esc(c.ten_mon)}"></label>
+                <label>Tín chỉ<input class="input" required name="credits" type="number" min="0" max="60" value="${Number(c.tin_chi)}"></label>
+                <button class="btn btn-primary">Cập nhật</button></form>`,onMount(root){
+                root.querySelector('#planEdit').onsubmit = e => {
+                    e.preventDefault();
+                    const f = new FormData(e.target);
+                    if (!f.get('subject').trim()) return;
+                    Object.assign(c,{ma_hp:f.get('code').trim(),ten_mon:f.get('subject').trim(),tin_chi:+f.get('credits')});
+                    recalcSem(sem);
+                    closeModal();
+                    paint();
+                };
+            }});
+        });
         container.querySelectorAll('[data-mv]').forEach((btn) => {
             btn.onclick = () => {
                 const [si, ci, dir] = btn.dataset.mv.split('|').map(Number);
@@ -447,5 +487,5 @@ export async function renderCreditPlanner(container, navigate) {
         });
     }
 
-    await fetchPlan(!(savedPlan && Array.isArray(savedPlan.semesters) && savedPlan.semesters.length));
+    await fetchPlan(!Array.isArray(savedPlan?.semesters));
 }

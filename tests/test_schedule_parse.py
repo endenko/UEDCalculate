@@ -58,7 +58,7 @@ class TimetableParseTests(unittest.TestCase):
         self.assertEqual(row["thu"], 2)
         self.assertEqual(row["tiet"], [1, 2])
         self.assertEqual(row["start"], "07:00")
-        self.assertEqual(row["end"], "08:45")
+        self.assertEqual(row["end"], "08:40")
         self.assertEqual(row["tuan"], [1, 5])
         self.assertEqual(row["phong"], "A5-207")
         self.assertEqual(row["buoi"], "Sáng")

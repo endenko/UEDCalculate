@@ -1345,3 +1345,26 @@ table.data-table tr.row-danger { background: var(--red-soft); }
 .priority-tag.p3 { background: var(--blue-light); color: var(--blue); }
 .priority-tag.p4 { background: var(--yellow-soft); color: #92400E; }
 .priority-tag.p5 { background: var(--green-soft); color: var(--green); }
+
+.real-map { position:relative; max-width:780px; margin:0 auto 14px; }
+.real-map img { width:100%; height:auto; display:block; border-radius:14px; }
+.real-map .map-pin { position:absolute; transform:translate(-50%,-50%); background:#1646b8; border:2px solid white; padding:0; width:16px; height:16px; cursor:pointer; border-radius:50%; box-shadow:0 0 0 5px #3463ec40; }
+.real-map .lit { background:#d44211; animation:campusPulse 1.6s ease-out infinite; }
+@keyframes campusPulse { from {box-shadow:0 0 0 3px #fa701bab} to {box-shadow:0 0 0 18px transparent} }
+@media (prefers-reduced-motion:reduce) { .real-map .lit {animation:none} }
+.score-row { display:flex;align-items:center;justify-content:space-between;gap:14px;border-top:1px solid var(--border);padding-top:12px;font-size:14px; }
+.score-row span { white-space:nowrap; }
+.score-row select { width:min(46%,225px); }
+#conduct label>.input,#conduct label>.select { margin-top:5px; }
+#conductPaper {display:none}
+@media print {
+    body:has(#conductPaper)>:not(#conductPaper) {display:none!important}
+    body:has(#conductPaper),html:has(#conductPaper) {display:block!important;height:auto!important;overflow:visible!important;padding:0!important;margin:0!important;background:white!important}
+    #conductPaper {display:block;color:black;font:11pt/1.2 "Times New Roman",serif}
+    #conductPaper section:first-child {break-after:page}
+    #conductPaper table {width:100%;border-collapse:collapse}
+    #conductPaper td,#conductPaper th {border:1px solid black;padding:3px 5px;text-align:center}
+    #conductPaper td:first-child {text-align:left}
+    #conductPaper tr {break-inside:avoid}
+    #conductPaper .signatures {display:flex;justify-content:space-around;text-align:center;margin:14px 0}
+}

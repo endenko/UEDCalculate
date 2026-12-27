@@ -27,6 +27,13 @@ const SOURCE_MODES = [
     { id: 'handwriting', label: 'Viết tay' },
 ];
 
+function lessonKey(r) {
+    return JSON.stringify([String(r.courseCode || r.ma_hp || r.courseName || r.ten_mon || '').trim().toLowerCase(),
+        Number(r.weekday || r.thu), r.startTime || r.start, r.endTime || r.end,
+        r.classroom || r.phong || '', r.courseGroup || r.group || r.nhom || '',
+        [...new Set(r.studyWeeks || r.tuan || [])].sort((a,b)=>a-b).join(',')]);
+}
+
 function modeMetaById(id) {
     return OCR_MODES.find((m) => m.id === id) || OCR_MODES[0];
 }
@@ -69,9 +76,9 @@ export async function renderOcrCenter(container, navigate, params = {}) {
         if (!Array.isArray(rows)) return;
         if (modeKey === 'timetable') {
             const existing = (await getAll('timetables')).filter((t) => t.semesterId === semId);
-            const keys = new Set(existing.map((t) => `${(t.courseCode || t.courseName || '').toLowerCase()}|${t.weekday}|${t.startTime}`));
+            const keys = new Set(existing.map(lessonKey));
             rows.forEach((r) => {
-                const k = `${(r.ma_hp || r.ten_mon || '').toLowerCase()}|${r.thu || ''}|${r.start || ''}`;
+                const k = lessonKey(r);
                 r._duplicate = keys.has(k);
                 r._include = !r._duplicate;
             });
@@ -133,7 +140,7 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                             state.mode='timetable'; state.resolvedMode='timetable'; state.result={mode:'timetable',warnings:[]};
                             state.editedRows=[]; state.step='review'; state.rawFile=null; state.processedFile=null;
                         }
-                        state.editedRows.push({ma_hp:code,ten_mon:name,nhom:group,tin_chi:Number(tc),giang_vien:gv,phong:room,thu:Number(day),tiet:Array.from({length:Number(count)},(_,i)=>Number(start)+i),tuan:[],_include:true,provisional:true,missing_fields:['tuần học']});
+                        state.editedRows.push({ma_hp:code,ten_mon:name,nhom:group,tin_chi:Number(tc),giang_vien:gv,phong:room,thu:Number(day),start:PERIODS[start][0],end:PERIODS[last][1],tiet:Array.from({length:Number(count)},(_,i)=>Number(start)+i),tuan:[],_include:true,provisional:true,missing_fields:['tuần học']});
                         syncBackToActiveQueue();paint();
                     };
                     result.append(b);
@@ -190,6 +197,7 @@ export async function renderOcrCenter(container, navigate, params = {}) {
     }
 
     async function callOcrApi(file, requestedMode) {
+        if (!navigator.onLine) throw new Error('OCR cần mạng. Bạn có thể nhập tay tại Lịch học hoặc Lịch thi.');
         if (['https://d36qno8kvkjnnn.cloudfront.net', 'https://uedcalculategrade.id.vn'].includes(location.origin)) {
             return cloudOcr(file, requestedMode === 'transcript' ? state.sourceMode || 'computer' : requestedMode);
         }
@@ -331,20 +339,29 @@ export async function renderOcrCenter(container, navigate, params = {}) {
         }
         const activeRows = state.editedRows.filter((r) => r._include !== false);
         if (effMode==='timetable' && !activeRows.length) return toast('Chọn ít nhất một dòng trước khi lưu.', 'error');
+        if (effMode === 'timetable' && activeRows.some(r => !(r.thu>=2 && r.thu<=8) || !r.start || !r.end || r.end<=r.start ||
+            !r.tiet?.length || r.tiet.some(n=>!PERIODS[n]) || !r.tuan?.length || r.tuan.some(n=>!Number.isInteger(n)||n<1||n>30))) {
+            toast('Kiểm tra thứ, giờ, tiết và tuần của các dòng được chọn. Nhập số cách nhau bằng dấu phẩy.', 'warning');
+            return;
+        }
+        if (effMode === 'exam' && activeRows.some(r => !r.iso_date || !r.gio)) {
+            toast('Bổ sung ngày và giờ thi trước khi lưu.', 'warning');
+            return;
+        }
         const origDataUrl = state.keepImage && state.rawFile ? await readAsDataUrl(state.rawFile) : null;
         let savedCount = 0;
 
         if (effMode === 'timetable') {
             for (const r of activeRows) {
                 if (![2,3,4,5,6,7,8].includes(Number(r.thu)) || !r.tiet?.length || !r.tiet.every((n,i)=>PERIODS[n] && (!i || n===r.tiet[i-1]+1)) || r.tuan?.some(n=>!Number.isInteger(n)) || (r.provisional && !r.tuan?.length)) return toast('Kiểm tra thứ, tiết liên tiếp và tuần học từng dòng. Ví dụ 1-3,5 cho tuần học.', 'error');
-                r.start = PERIODS[r.tiet[0]][0]; r.end=PERIODS[r.tiet.at(-1)][1];
+
             }
             const existing = (await getAll('timetables')).filter((t) => t.semesterId === sem.semesterId);
-            const dupKeys = new Set(existing.map((t) => `${t.courseCode || t.courseName}|${t.weekday}|${t.startTime}`));
+            const dupKeys = new Set(existing.map(lessonKey));
             const palette = ['#E8F0FF', '#EEE8FF', '#FEF5DC', '#FDE8EA', '#DCF4EE', '#E6F4FE'];
             const toAdd = [];
             activeRows.forEach((r, idx) => {
-                const key = `${r.ma_hp || r.ten_mon}|${r.thu || ''}|${r.start || ''}`;
+                const key = lessonKey(r);
                 if (!r.ten_mon && !r.ma_hp) return;
                 if (dupKeys.has(key)) return;
                 dupKeys.add(key);
@@ -367,6 +384,9 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                     startTime: startT,
                     endTime: endT,
                     studyWeeks: weeks,
+                    courseGroup: r.nhom || '',
+                    classSize: r.si_so || '',
+                    sessionLabel: r.buoi || '',
                     lecturer: r.giang_vien || '',
                     classType: r.loai_hp || 'Lý thuyết',
                     color: palette[idx % palette.length],
@@ -402,6 +422,13 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                     startTime: r.gio || '07:30',
                     endTime: '',
                     classroom: r.phong || '',
+                    courseGroup: r.nhom || '',
+                    examGroup: r.nhom_thi || '',
+                    sessionLabel: r.buoi || '',
+                    deferDate: r.hoan || '',
+                    deferReason: r.ly_do || '',
+                    approval: r.duyet || '',
+                    approvalDate: r.ngay_duyet || '',
                     sbd: r.sbd || '',
                     examMethod: r.hinh_thuc || '',
                     examType: r.ky_thi || 'Cuối kỳ',
@@ -410,6 +437,10 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                     reminderLeads: ['7d', '3d', '1d', '3h', '30m'],
                 });
             });
+            if (state.result?.meta?.faculty_courses?.length) {
+                sem.facultyCourses = state.result.meta.faculty_courses;
+                await putItem('semesters',sem,true);
+            }
             await bulkPut('examinations', toAdd);
             savedCount = toAdd.length;
         } else if (effMode === 'transcript') {
@@ -520,8 +551,8 @@ export async function renderOcrCenter(container, navigate, params = {}) {
             state.activeQueueId = null;
         }
 
-        if (effMode === 'timetable') navigate('timetable');
-        else if (effMode === 'exam') navigate('exams');
+        if (effMode === 'timetable') navigate('timetable',{semesterId:sem.semesterId});
+        else if (effMode === 'exam') navigate('exams',{semesterId:sem.semesterId});
         else navigate('grades');
     }
 
@@ -787,6 +818,10 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                     </label>
                 </div>
 
+                ${effMode==='timetable'?`<label>Ngày bắt đầu tuần 1 (áp dụng cho học kỳ đã chọn)
+                    <input class="input" type="date" id="weekOne" value="${esc(state.result?.meta?.week_start||'')}"></label>`:''}
+                ${effMode==='exam' && state.result?.meta?.faculty_courses?.length?`<details><summary>Học phần khoa bố trí · chưa có ngày thi</summary>
+                    ${state.result.meta.faculty_courses.map((c,i)=>`<div class="form-grid">${Object.entries({ma_hp:'Mã HP',ten_mon:'Tên môn',nhom:'Nhóm',tin_chi:'TC',hinh_thuc:'Hình thức'}).map(([k,l])=>`<label>${l}<input class="input" data-faculty="${i}" data-prop="${k}" value="${esc(c[k]??'')}"></label>`).join('')}</div>`).join('')}</details>`:''}
                 <div id="ocrReviewBody"></div>
 
                 <div class="row-between" style="padding-top:8px;border-top:1px solid var(--border);">
@@ -797,6 +832,11 @@ export async function renderOcrCenter(container, navigate, params = {}) {
         `;
         renderIcons(stage);
 
+        const weekOne = stage.querySelector('#weekOne');
+        if(weekOne) weekOne.onchange=()=>{(state.result.meta??={}).week_start=weekOne.value;};
+        stage.querySelectorAll('[data-faculty]').forEach(input=>input.oninput=()=>{
+            state.result.meta.faculty_courses[+input.dataset.faculty][input.dataset.prop]=input.value;
+        });
         const btnSwitch = stage.querySelector('#btnSwitchDetected');
         if (btnSwitch && mismatchMeta) {
             btnSwitch.onclick = () => {
@@ -905,7 +945,7 @@ export async function renderOcrCenter(container, navigate, params = {}) {
             body.innerHTML = toolbarHtml + `
                 <div class="table-wrap">
                     <table class="data-table">
-                        <thead><tr><th>Lưu</th><th>Mã HP</th><th>Tên học phần</th><th>Thứ</th><th>Tiết</th><th>Tuần học</th><th>Phòng</th><th>Nhóm</th><th>TC</th><th>Giảng viên</th><th>Độ tin cậy</th><th></th></tr></thead>
+                        <thead><tr><th>Lưu</th><th>Mã HP</th><th>Tên học phần</th><th>Thứ</th><th>Tiết</th><th>Tuần học</th><th>Phòng</th><th>Nhóm HP</th><th>TC</th><th>Sĩ số</th><th>Buổi</th><th>Giảng viên</th><th>Bắt đầu</th><th>Kết thúc</th><th>Độ tin cậy</th><th></th></tr></thead>
                         <tbody>
                             ${state.editedRows.map((r, i) => `
                                 <tr class="${r._duplicate ? 'row-warn' : ((r.confidence || 70) < 65 || r.validation_status === 'needs_review' ? 'row-warn' : '')}">
@@ -918,8 +958,12 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                                     <td><input class="input" style="width:86px;padding:6px;" data-i="${i}" data-f="phong" value="${esc(r.phong || '')}" /></td>
                                     <td><input class="input" style="min-width:99px" data-i="${i}" data-f="nhom" value="${esc(r.nhom || '')}"/>${r.provisional?'Dự kiến':''}</td>
                                     <td><input class="input" style="min-width:63px" type="number" min="1" max="30" data-i="${i}" data-f="tin_chi" value="${esc(r.tin_chi || '')}"/></td>
-                                    <td><input class="input" style="min-width:175px" data-i="${i}" data-f="giang_vien" value="${esc(r.giang_vien || '')}"/></td>
-                                    <td>${r.provisional ? 'Tra cứu' : confBadge(r.confidence)}</td>
+                                    <td><input class="input" style="min-width:125px" type="text" data-i="${i}" data-f="si_so" value="${esc(r.si_so || '')}" /></td>
+                                    <td><input class="input" style="min-width:125px" type="text" data-i="${i}" data-f="buoi" value="${esc(r.buoi || '')}" /></td>
+                                    <td><input class="input" style="min-width:125px" type="text" data-i="${i}" data-f="giang_vien" value="${esc(r.giang_vien || '')}" /></td>
+                                    <td><input class="input" style="min-width:125px" type="time" data-i="${i}" data-f="start" value="${esc(r.start || '')}" /></td>
+                                    <td><input class="input" style="min-width:125px" type="time" data-i="${i}" data-f="end" value="${esc(r.end || '')}" /></td>
+                                    <td>${confBadge(r.confidence)}</td>
                                     <td><button class="btn btn-danger btn-sm btn-icon" data-del="${i}" aria-label="Xóa dòng">${icon('trash-2')}</button></td>
                                 </tr>
                             `).join('')}
@@ -931,7 +975,7 @@ export async function renderOcrCenter(container, navigate, params = {}) {
             body.innerHTML = toolbarHtml + `
                 <div class="table-wrap">
                     <table class="data-table">
-                        <thead><tr><th>Lưu</th><th>Mã HP</th><th>Môn thi</th><th>Ngày thi</th><th>Giờ</th><th>Phòng</th><th>SBD</th><th>Hình thức</th><th>Độ tin cậy</th><th></th></tr></thead>
+                        <thead><tr><th>Lưu</th><th>Mã HP</th><th>Môn thi</th><th>Ngày thi</th><th>Giờ</th><th>Phòng</th><th>SBD</th><th>Hình thức</th><th>Nhóm HP</th><th>Nhóm thi</th><th>Buổi</th><th>Ngày đăng ký hoãn</th><th>Lý do</th><th>Trạng thái duyệt</th><th>Ngày duyệt</th><th>Độ tin cậy</th><th></th></tr></thead>
                         <tbody>
                             ${state.editedRows.map((r, i) => `
                                 <tr class="${r._duplicate ? 'row-warn' : ((r.confidence || 70) < 65 || r.validation_status === 'needs_review' ? 'row-warn' : '')}">
@@ -943,6 +987,13 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                                     <td><input class="input" style="width:86px;padding:6px;" data-i="${i}" data-f="phong" value="${esc(r.phong || '')}" /></td>
                                     <td><input class="input tabular" style="width:66px;padding:6px;" data-i="${i}" data-f="sbd" value="${esc(r.sbd || '')}" /></td>
                                     <td><input class="input" style="width:110px;padding:6px;" data-i="${i}" data-f="hinh_thuc" value="${esc(r.hinh_thuc || '')}" /></td>
+                                    <td><input class="input" style="min-width:125px" type="text" data-i="${i}" data-f="nhom" value="${esc(r.nhom || '')}" /></td>
+                                    <td><input class="input" style="min-width:125px" type="text" data-i="${i}" data-f="nhom_thi" value="${esc(r.nhom_thi || '')}" /></td>
+                                    <td><input class="input" style="min-width:125px" type="text" data-i="${i}" data-f="buoi" value="${esc(r.buoi || '')}" /></td>
+                                    <td><input class="input" style="min-width:125px" type="text" data-i="${i}" data-f="hoan" value="${esc(r.hoan || '')}" /></td>
+                                    <td><input class="input" style="min-width:125px" type="text" data-i="${i}" data-f="ly_do" value="${esc(r.ly_do || '')}" /></td>
+                                    <td><input class="input" style="min-width:125px" type="text" data-i="${i}" data-f="duyet" value="${esc(r.duyet || '')}" /></td>
+                                    <td><input class="input" style="min-width:125px" type="text" data-i="${i}" data-f="ngay_duyet" value="${esc(r.ngay_duyet || '')}" /></td>
                                     <td>${confBadge(r.confidence)}</td>
                                     <td><button class="btn btn-danger btn-sm btn-icon" data-del="${i}" aria-label="Xóa dòng">${icon('trash-2')}</button></td>
                                 </tr>
@@ -1018,8 +1069,12 @@ export async function renderOcrCenter(container, navigate, params = {}) {
                         return Array.from({length:+(m[2]||m[1])-Number(m[1])+1},(_,i)=>i+Number(m[1]));
                     }))].sort((a,b)=>a-b);
                     if(!inp.value.trim()) row[f]=[];
-                    if(f==='tiet'){ row.start='';row.end=''; }
-                } else if (f === 'thu' || f === 'tin_chi' || f === 'lan') {
+                    if (f === 'tiet') {
+                        row.start = PERIODS[row.tiet[0]]?.[0] || '';
+                        row.end = PERIODS[row.tiet.at(-1)]?.[1] || '';
+                        for (const field of ['start','end']) body.querySelector(`[data-i="${idx}"][data-f="${field}"]`).value = row[field];
+                    }
+                } else if (f === 'thu'  || f === 'tin_chi' || f === 'lan') {
                     row[f] = inp.value === '' ? null : Number(inp.value);
                 } else if (f === 'diem_10') {
                     row[f] = inp.value === '' ? null : Number(inp.value);

@@ -8,23 +8,30 @@ import { closeModal, esc, icon, openModal, renderIcons, semesterFullLabel, toast
 export async function renderCatalog(container) {
     const semesters = await getAll('semesters');
     const curSem = await getCurrentSemester();
-    const state = { q: '', khoa: '', courses: [], faculties: [], total: 0, loading: false, offline: false };
+    let requestId = 0;
+    const state = { offset: 0, q: '', khoa: '', courses: [], faculties: [], total: 0, loading: false, offline: false };
 
-    async function search() {
+    async function search(offset=0) {
+        const current = ++requestId;
+        state.offset = offset;
+        state.courses = [];
+        state.total = 0;
         state.loading = true;
         paint();
         try {
-            const params = new URLSearchParams({ limit: '40' });
+            const params = new URLSearchParams({ limit: '40', offset: String(offset) });
             if (state.q.trim()) params.set('q', state.q.trim());
             if (state.khoa) params.set('khoa', state.khoa);
             const res = await fetch(`/api/academic/courses?${params.toString()}`);
             if (!res.ok) throw new Error('offline');
             const json = await res.json();
+            if (current !== requestId || !container.querySelector("#catQ")) return;
             state.courses = json.courses || [];
             state.faculties = json.faculties || state.faculties;
             state.total = json.total || 0;
             state.offline = false;
         } catch (_e) {
+            if (current !== requestId || !container.querySelector("#catQ")) return;
             state.offline = true;
         }
         state.loading = false;
@@ -64,7 +71,7 @@ export async function renderCatalog(container) {
                         semesterType: sem.semesterType,
                         courseCode: course.ma_hp || '',
                         courseName: course.ten_mon,
-                        credits: Number(course.tin_chi) || 3,
+                        credits: Number(course.tin_chi ?? 3),
                         score10: null,
                         letterGrade: '',
                         gradePoint: null,
@@ -78,6 +85,18 @@ export async function renderCatalog(container) {
                 };
             },
         });
+    }
+
+    function details(course) {
+        return (course.programs||[]).map(program=>{
+            const rows = (course.details||[]).filter(d=>d.program===program);
+            return `<p><b>${esc(program)}</b>${rows.map(d=>{
+                const kind = {bat_buoc:'Bắt buộc',tu_chon:'Tự chọn'}[d.kind] || d.kind || '';
+                const source = /^https:\/\/(?:[\w-]+\.)*ued\.udn\.vn\//i.test(d.source) ?
+                    `<a href="${esc(d.source)}" target="_blank" rel="noopener">CTĐT gốc ↗</a>` : '';
+                return `<br>Khóa ${esc(d.cohort||'—')} · HK ${esc(d.term||'—')} · ${esc(d.credits??'—')} TC · ${esc(kind)} ${esc(d.group||'')} ${source}`;
+            }).join('')||'<br>Chưa có kế hoạch chi tiết theo kỳ.'}</p>`;
+        }).join('') || 'Chưa có dữ liệu';
     }
 
     function paint() {
@@ -108,7 +127,10 @@ export async function renderCatalog(container) {
             </div>
 
             <div class="card">
-                <div class="card-title"><span>Kết quả (${state.total} học phần)</span></div>
+                <div class="card-title"><span>Kết quả (${state.total} học phần)</span>
+                    ${state.total ? `<div class="row"><button class="btn btn-outline btn-sm" id="prevPage" ${!state.offset?'disabled':''}>← Trước</button>
+                    ${state.offset+1}–${state.offset+state.courses.length}
+                    <button class="btn btn-soft btn-sm" id="nextPage" ${state.offset+40>=state.total?'disabled':''}>Sau →</button></div>`:''}</div>
                 ${state.loading ? `<div class="empty-state"><p>Đang tìm kiếm...</p></div>` : (state.courses.length ? `
                     <div class="table-wrap">
                         <table class="data-table">
@@ -117,7 +139,9 @@ export async function renderCatalog(container) {
                                 ${state.courses.map((c, i) => `
                                     <tr>
                                         <td class="tabular xs fw-600">${esc(c.ma_hp || '—')}</td>
-                                        <td class="fw-700">${esc(c.ten_mon)}</td>
+                                        <td class="fw-700">${esc(c.ten_mon)}
+                                        <details class="small muted"><summary>Chương trình đào tạo (${c.programs?.length||0})</summary>
+                                        ${details(c)}</details></td>
                                         <td class="tabular">${c.tin_chi ?? '—'}</td>
                                         <td class="small muted">${esc(c.khoa || '')}</td>
                                         <td><button class="btn btn-soft btn-sm" data-add-cat="${i}">${icon('plus')} Thêm</button></td>
@@ -131,6 +155,10 @@ export async function renderCatalog(container) {
         `;
         renderIcons(container);
 
+        if (state.total) {
+            container.querySelector('#prevPage').onclick = () => search(state.offset-40);
+            container.querySelector('#nextPage').onclick = () => search(state.offset+40);
+        }
         container.querySelector('#catSearchForm').onsubmit = (e) => {
             e.preventDefault();
             state.q = container.querySelector('#catQ').value;
