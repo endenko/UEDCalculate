@@ -169,7 +169,7 @@ def academic_courses():
     for course in items:
         course["details"] = []
         for program in course.get("programs", []):
-            plan = plans.get(program) or {}
+            plan = plans.get(program) or plans.get(program.split(" (khóa ")[0]) or {}
             matches = [c for c in plan.get("courses", []) if course["ma_hp"] and c.get("ma_hp") == course["ma_hp"]]
             for match in matches:
                 course["details"].append({

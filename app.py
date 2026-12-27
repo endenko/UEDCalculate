@@ -155,6 +155,21 @@ def reconstruct_lines_phone(word_list):
 
 
 def reconstruct_lines(word_list, mode):
+    # Dense portal rows are closer together than the generic merge threshold.
+    # Measure their spacing from the course code column before joining words.
+    if mode in ('phone', 'computer') and word_list:
+        import statistics
+        ys = sorted(w['y'] for w in word_list if re.fullmatch(r'\d{8}', w['text']))
+        groups = sum(bool(re.fullmatch(r'\d{2}-\d{4}', w['text'])) for w in word_list)
+        if len(ys) >= 3 and groups >= 2:
+            pitch = statistics.median(b-a for a,b in zip(ys,ys[1:]))
+            if pitch > 6:
+                rows = []
+                for word in sorted(word_list, key=lambda w: w['y']):
+                    if not rows or word['y'] - rows[-1][0]['y'] > pitch * .55:
+                        rows.append([])
+                    rows[-1].append(word)
+                return [' '.join(w['text'] for w in sorted(row, key=lambda w: w['x'])) for row in rows]
     if mode == 'phone':
         return reconstruct_lines_phone(word_list)
     if mode == 'handwriting':
